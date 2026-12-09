@@ -1,4 +1,4 @@
-# MACSEG Campo — Válvulas de Segurança (versão 2)
+# MACSEG Campo — Válvulas de Segurança (versão 3)
 
 App de campo (PWA) para emitir o Certificado de Ensaio, Inspeção e Manutenção em Válvula de Segurança e/ou Alívio.
 
@@ -28,6 +28,8 @@ O repositório público expõe apenas o código. Clientes, válvulas e certifica
 4. Em **Credenciais > Criar credenciais > ID do cliente OAuth**:
    - Tipo **Aplicativo da Web**.
    - Em **Origens JavaScript autorizadas**, adicione `https://SEU-USUARIO.github.io`.
+   - Se o projeto foi criado numa conta pessoal e o Drive está em outra conta (ex.: `macsegengenharia@gmail.com`), cadastre a conta do Drive em **Público-alvo > Usuários de teste**. O dono do projeto não precisa ser a mesma conta do Drive.
+   - No app, em **Config. > Conta Google do Drive da empresa**, informe essa conta.
 5. Copie o **Client ID** (termina em `.apps.googleusercontent.com`) e cole no app, em **Config. > Google Drive**.
 
 O app pede a permissão completa do Drive. Ela é necessária para gravar dentro das pastas que você já criou. Como o app fica em modo "teste", só os e-mails cadastrados como usuários de teste conseguem entrar.

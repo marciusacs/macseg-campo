@@ -71,6 +71,7 @@ const DEFAULTS = {
   seq: { ano: new Date().getFullYear(), prox: 1 },
   rodape: 'MACSEG Inspeções e Calibrações',
   googleClientId: '',
+  googleConta: 'macsegengenharia@gmail.com',
   backupFolder: '',
   subpasta: '{ANO}/CCV',
   assinatura: '',
@@ -530,6 +531,7 @@ const Drive = (() => {
         client_id: CFG.googleClientId,
         scope: 'https://www.googleapis.com/auth/drive',
         prompt: silent ? '' : undefined,
+        login_hint: CFG.googleConta || undefined,
         callback: r => {
           if (r.error) return rej(new Error(r.error_description || r.error));
           token = r.access_token; exp = Date.now() + (r.expires_in || 3600) * 1000; res(token);
@@ -743,6 +745,8 @@ async function viewConfig() {
   </div>
   <div class="card"><h2>Google Drive</h2>
     <label>Client ID do Google (OAuth)<input id="gcid" value="${esc(CFG.googleClientId)}" placeholder="xxxxxxxx.apps.googleusercontent.com"></label>
+    <label>Conta Google do Drive da empresa<input id="gconta" type="email" value="${esc(CFG.googleConta || '')}"></label>
+    <div class="hint">O login do app vai direto para esta conta. Ela precisa estar cadastrada como usuário de teste no Google Cloud.</div>
     <label>Subpastas dentro da pasta da empresa<input id="subp" value="${esc(CFG.subpasta)}"></label>
     <div class="hint">Use {ANO} para o ano da calibração. Padrão: {ANO}/CCV → EMPRESAS/&lt;empresa&gt;/2026/CCV.</div>
     <label>Pasta de backup dos dados (link, opcional)<input id="bkp" value="${esc(CFG.backupFolder)}"></label>
@@ -769,13 +773,13 @@ async function viewConfig() {
     CFG.resp = { nome: $('#rNome').value.trim(), cargo: $('#rCargo').value.trim(), crea: $('#rCrea').value.trim() };
     CFG.prefixo = $('#pref').value.trim() || 'CMT-VS';
     CFG.seq.prox = Math.max(1, parseInt($('#prox').value, 10) || 1);
-    CFG.googleClientId = $('#gcid').value.trim(); CFG.backupFolder = $('#bkp').value.trim(); CFG.subpasta = $('#subp').value.trim();
+    CFG.googleClientId = $('#gcid').value.trim(); CFG.backupFolder = $('#bkp').value.trim(); CFG.subpasta = $('#subp').value.trim(); CFG.googleConta = $('#gconta').value.trim();
     CFG.textoProcedimento = $('#tProc').value.trim(); CFG.etapas = et;
     CFG.recomendacoes = $('#tRec').value.split('\n').map(s => s.trim()).filter(Boolean);
     CFG.vedacaoPct = num($('#ved').value) || 90; CFG.rodape = $('#rod').value.trim();
     await saveCfg(); toast('Configurações salvas.'); router();
   };
-  $('#conn').onclick = async () => { try { CFG.googleClientId = $('#gcid').value.trim(); await saveCfg(); await Drive.connect(); toast('Conectado ao Google.'); } catch (e) { alert(e.message); } };
+  $('#conn').onclick = async () => { try { CFG.googleClientId = $('#gcid').value.trim(); CFG.googleConta = $('#gconta').value.trim(); await saveCfg(); await Drive.connect(); toast('Conectado ao Google.'); } catch (e) { alert(e.message); } };
   $('#bkNow').onclick = async () => { try { CFG.backupFolder = $('#bkp').value.trim(); await saveCfg(); await Drive.backup(false); } catch (e) { alert(e.message); } };
   $('#exp').onclick = async () => {
     const blob = new Blob([JSON.stringify(await exportData(), null, 1)], { type: 'application/json' });
