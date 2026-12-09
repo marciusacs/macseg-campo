@@ -8,14 +8,15 @@ const DB = (() => {
   function open() {
     if (dbp) return dbp;
     dbp = new Promise((res, rej) => {
-      const r = indexedDB.open('macseg-campo', 1);
+      const r = indexedDB.open('macseg-campo', 2);
       r.onupgradeneeded = () => {
-        const d = r.result;
-        d.createObjectStore('kv');
-        d.createObjectStore('clientes', { keyPath: 'id' });
-        d.createObjectStore('padroes', { keyPath: 'id' });
-        d.createObjectStore('certs', { keyPath: 'id' });
-        d.createObjectStore('pdfs');
+        const d = r.result, has = n => d.objectStoreNames.contains(n);
+        if (!has('kv')) d.createObjectStore('kv');
+        if (!has('clientes')) d.createObjectStore('clientes', { keyPath: 'id' });
+        if (!has('padroes')) d.createObjectStore('padroes', { keyPath: 'id' });
+        if (!has('certs')) d.createObjectStore('certs', { keyPath: 'id' });
+        if (!has('pdfs')) d.createObjectStore('pdfs');
+        if (!has('servicos')) d.createObjectStore('servicos', { keyPath: 'id' }); // v2: lotes de serviço (ART + período)
       };
       r.onsuccess = () => res(r.result);
       r.onerror = () => rej(r.error);
@@ -109,11 +110,26 @@ async function loadCfg() {
       if (m) { k.cidade = m[1].toUpperCase(); k.uf = m[2].toUpperCase(); await DB.put('clientes', k); }
     }
   }
+  // v2: certificados antigos sem serviço vão para um serviço criado com a ART que estava no cliente
+  const semServ = (await DB.all('certs')).filter(x => !x.servicoId);
+  if (semServ.length) {
+    const porCli = {};
+    semServ.forEach(x => (porCli[x.clienteId || ''] = porCli[x.clienteId || ''] || []).push(x));
+    for (const [cid, lst] of Object.entries(porCli)) {
+      const k = cid ? await DB.get('clientes', cid) : null;
+      const ds = lst.map(x => x.dataCalibracao).filter(Boolean).sort();
+      const sv = { id: uid(), clienteId: cid, art: (k && k.art) || lst.find(x => x.art)?.art || '', inicio: ds[0] || today(), fim: ds.length && ds[ds.length - 1] !== ds[0] ? ds[ds.length - 1] : '', descricao: 'Certificados anteriores', criadoEm: new Date().toISOString() };
+      await DB.put('servicos', sv);
+      for (const x of lst) { x.servicoId = sv.id; await DB.put('certs', x); }
+    }
+  }
   if (!c) {
     await DB.put('kv', CFG, 'cfg');
     // dados iniciais retirados da planilha atual
     await DB.put('padroes', { id: uid(), apelido: 'Zurich 0-25', instrumento: 'Manômetro Padrão Analógico', fabricante: 'Zurich', tipo: 'Analógico', serie: 'A33072 / 05 / 2024', faixaMin: 0, faixaMax: 25, resolucao: '0,1', classe: 'A3', certificado: '307089/26', validade: '2027-04-19', ativo: true });
-    await DB.put('clientes', { id: uid(), nome: 'BOI BRASIL - ARAGUAÍNA', cidade: 'ARAGUAÍNA', uf: 'TO', cnpj: '', endereco: 'ROD BR 153 KM 137 A DIREITA, EST DA AGUA AMARELA, ZONA RURAL, CEP: 77.834-899, ARAGUAÍNA-TO', art: 'TO20260644588', sigla: 'BBARA', pastaDrive: '', logo: '' });
+    const cid = uid();
+    await DB.put('clientes', { id: cid, nome: 'BOI BRASIL - ARAGUAÍNA', cidade: 'ARAGUAÍNA', uf: 'TO', cnpj: '', endereco: 'ROD BR 153 KM 137 A DIREITA, EST DA AGUA AMARELA, ZONA RURAL, CEP: 77.834-899, ARAGUAÍNA-TO', sigla: 'BBARA', pastaDrive: '', logo: '' });
+    await DB.put('servicos', { id: uid(), clienteId: cid, art: 'TO20260644588', inicio: '2026-12-03', fim: '', descricao: 'Calibração anual 2026', criadoEm: new Date().toISOString() });
   }
   return CFG;
 }
@@ -128,6 +144,8 @@ function setTitle(t, nav) {
 const routes = [
   [/^#?\/?$/, viewHome],
   [/^#\/pasta\/(.+)$/, viewPasta],
+  [/^#\/servico\/(.+)$/, viewServico],
+  [/^#\/servico-editar\/(.+)$/, viewServicoEdit],
   [/^#\/cert\/(.+)$/, viewCert],
   [/^#\/clientes$/, viewClientes],
   [/^#\/cliente\/(.+)$/, viewCliente],
@@ -163,7 +181,7 @@ function statusTag(c) {
 const onlyDigits = v => String(v || '').replace(/\D/g, '');
 function clienteMatch(k, q) {
   if (!q) return true;
-  const txt = [k.nome, k.cidade, k.uf, k.cnpj, k.endereco, k.sigla, k.art, k.contato].join(' ').toLowerCase();
+  const txt = [k.nome, k.cidade, k.uf, k.cnpj, k.endereco, k.sigla, k.contato, ...(k._arts || [])].join(' ').toLowerCase();
   const nq = q.toLowerCase().trim();
   if (txt.includes(nq)) return true;
   const dq = onlyDigits(q);
@@ -174,7 +192,7 @@ function clienteCard(k, stats) {
   return `<div class="list-item" data-id="${k.id}"><div class="grow">
     <b>${esc(k.nome)}</b>
     <small>${esc([k.cidade, k.uf].filter(Boolean).join(' - ') || k.endereco || '')}${k.cnpj ? ' · CNPJ ' + esc(k.cnpj) : ''}</small>
-    <small>${st.total} válvula(s) · ${st.rasc} rascunho(s)${st.pend ? ' · <span style="color:#7a5a00">' + st.pend + ' p/ enviar</span>' : ''}${st.ult ? ' · última calibração ' + dBR(st.ult) : ''}</small>
+    <small>${k._nserv || 0} serviço(s) · ${st.total} válvula(s) · ${st.rasc} rascunho(s)${st.pend ? ' · <span style="color:#7a5a00">' + st.pend + ' p/ enviar</span>' : ''}${st.ult ? ' · última calibração ' + dBR(st.ult) : ''}</small>
   </div><span style="font-size:22px;color:var(--muted)">›</span></div>`;
 }
 async function certStats() {
@@ -186,16 +204,21 @@ async function certStats() {
   });
   return { certs, st };
 }
+async function withArts(clientes) {
+  const sv = await DB.all('servicos');
+  clientes.forEach(k => { k._arts = sv.filter(x => x.clienteId === k.id).map(x => x.art).filter(Boolean); k._nserv = sv.filter(x => x.clienteId === k.id).length; });
+  return clientes;
+}
 async function viewHome() {
   setTitle('Início', 'home');
-  const [clientes, { certs, st }] = await Promise.all([DB.all('clientes'), certStats()]);
+  const [clientes, { certs, st }] = await Promise.all([DB.all('clientes').then(withArts), certStats()]);
   clientes.sort((a, b) => a.nome.localeCompare(b.nome));
   const pend = certs.filter(c => c.status === 'emitido' && c.drive?.status !== 'enviado').length;
   main().innerHTML = `
     ${pend ? `<div class="alert warn" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
       <span>${pend} certificado(s) aguardando envio ao Drive.</span><button class="btn sm" id="syncNow">Enviar agora</button></div>` : ''}
     <div class="card"><h2>Abrir pasta de trabalho</h2>
-      <label>🔍 Buscar cliente<input id="q" type="search" placeholder="Nome, cidade, CNPJ…"></label>
+      <label>🔍 Buscar cliente<input id="q" type="search" placeholder="Nome, cidade, CNPJ, ART…"></label>
       <label>ou selecione na lista<select id="sel"><option value="">Selecione o cliente…</option>
         ${clientes.map(k => `<option value="${k.id}">${esc(k.nome)}</option>`).join('')}</select></label>
       <button class="btn yel block" id="novoCli">＋ Novo cliente</button>
@@ -215,20 +238,104 @@ async function viewHome() {
 }
 
 /* ======================= Pasta de trabalho do cliente ======================= */
-const pastaState = {}; // filtros e seleção por cliente, mantidos ao voltar de um certificado
+function periodo(sv) {
+  if (!sv) return '';
+  if (!sv.fim || sv.fim === sv.inicio) return dBR(sv.inicio);
+  return `${dBR(sv.inicio)} a ${dBR(sv.fim)}`;
+}
+function servicoTitulo(sv) { return sv ? (sv.art ? 'ART ' + sv.art : (sv.descricao || 'Serviço ' + dBR(sv.inicio))) : 'Serviço'; }
+
+/* ======================= Pasta do cliente: lotes de serviço ======================= */
 async function viewPasta(cliId) {
   const cli = await DB.get('clientes', cliId);
   if (!cli) { location.hash = '#/'; return; }
   setTitle(cli.nome, 'home');
-  const S = pastaState[cliId] || (pastaState[cliId] = { q: '', data: '', st: '', sel: new Set() });
-  let certs = (await DB.all('certs')).filter(c => c.clienteId === cliId);
+  const [servs, certs] = await Promise.all([DB.all('servicos'), DB.all('certs')]);
+  const lst = servs.filter(x => x.clienteId === cliId).sort((a, b) => (b.inicio || '').localeCompare(a.inicio || ''));
+  const cc = certs.filter(c => c.clienteId === cliId);
+  const cnt = id => { const l = cc.filter(c => c.servicoId === id); return { t: l.length, r: l.filter(c => c.status !== 'emitido').length, p: l.filter(c => c.status === 'emitido' && c.drive?.status !== 'enviado').length, rep: l.filter(c => c.aprovada === 'NÃO').length }; };
   main().innerHTML = `
+    <a class="backlink" href="#/">‹ Início</a>
     <div class="card" style="padding:12px 14px">
       <div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start">
         <div><b style="font-size:16px">${esc(cli.nome)}</b>
-          <div class="muted" style="font-size:13px">${esc([cli.cidade, cli.uf].filter(Boolean).join(' - '))}${cli.cnpj ? ' · CNPJ ' + esc(cli.cnpj) : ''}${cli.art ? ' · ART ' + esc(cli.art) : ''}</div></div>
+          <div class="muted" style="font-size:13px">${esc([cli.cidade, cli.uf].filter(Boolean).join(' - '))}${cli.cnpj ? ' · CNPJ ' + esc(cli.cnpj) : ''}</div></div>
         <a class="btn sec sm" href="#/cliente/${cli.id}">Editar</a>
       </div>
+    </div>
+    <button class="btn yel block" id="novoServ" style="margin-bottom:12px">＋ Novo serviço</button>
+    <div id="list">${lst.length ? lst.map(sv => { const n = cnt(sv.id); return `
+      <div class="list-item" data-id="${sv.id}"><div class="grow">
+        <b>${sv.art ? 'ART ' + esc(sv.art) : '<span style="color:var(--muted)">Sem ART</span>'}</b>
+        <small>${esc(periodo(sv))}${sv.descricao ? ' · ' + esc(sv.descricao) : ''}</small>
+        <small>${n.t} certificado(s) · ${n.r} rascunho(s)${n.rep ? ' · <span style="color:var(--bad)">' + n.rep + ' reprovada(s)</span>' : ''}${n.p ? ' · <span style="color:#7a5a00">' + n.p + ' p/ enviar</span>' : ''}</small>
+      </div><span style="font-size:22px;color:var(--muted)">›</span></div>`; }).join('') : '<p class="muted">Nenhum serviço cadastrado. Toque em “Novo serviço” para informar a ART e o período e começar a cadastrar as válvulas.</p>'}</div>
+    ${cc.length ? `<a class="btn sec block" href="#/servico/todos-${cli.id}" style="margin-top:6px">🔍 Buscar em todos os certificados do cliente (${cc.length})</a>` : ''}`;
+  $('#novoServ').onclick = () => { location.hash = '#/servico-editar/novo-' + cliId; };
+  $('#list').onclick = e => { const it = e.target.closest('.list-item'); if (it) location.hash = '#/servico/' + it.dataset.id; };
+}
+
+async function viewServicoEdit(id) {
+  const isNew = id.startsWith('novo-');
+  const sv = isNew ? { id: uid(), clienteId: id.slice(5), art: '', inicio: today(), fim: '', descricao: '', criadoEm: new Date().toISOString() } : await DB.get('servicos', id);
+  if (!sv) { location.hash = '#/'; return; }
+  const cli = await DB.get('clientes', sv.clienteId);
+  if (!cli) { location.hash = '#/'; return; }
+  setTitle(isNew ? 'Novo serviço' : 'Serviço', 'home');
+  const certs = (await DB.all('certs')).filter(c => c.servicoId === sv.id);
+  const emitidos = certs.filter(c => c.status === 'emitido').length;
+  main().innerHTML = `
+    <a class="backlink" href="${isNew ? '#/pasta/' + cli.id : '#/servico/' + sv.id}">‹ Voltar</a>
+    <div class="card"><h2>${esc(cli.nome)}</h2>
+      <label>Nº da ART (deixe em branco se não houver)<input id="art" value="${esc(sv.art)}" autocapitalize="characters"></label>
+      <div class="row">
+        <label>Data de execução / início *<input id="ini" type="date" value="${esc(sv.inicio)}"></label>
+        <label>Término (se for período)<input id="fim" type="date" value="${esc(sv.fim)}"></label>
+      </div>
+      <label>Descrição (opcional)<input id="desc" value="${esc(sv.descricao)}" placeholder="Ex.: Calibração anual 2026"></label>
+      ${emitidos ? `<div class="hint">${emitidos} certificado(s) já emitido(s) neste serviço. Alterar a ART vale para os próximos; os já emitidos mantêm a ART impressa, a menos que sejam corrigidos (revisão).</div>` : ''}
+    </div>
+    <div class="actions"><button class="btn block" id="save">${isNew ? 'Criar serviço' : 'Salvar'}</button>
+      ${!isNew ? `<button class="btn danger sm" id="del">Excluir serviço</button>` : ''}</div>`;
+  $('#save').onclick = async () => {
+    sv.art = $('#art').value.trim().toUpperCase(); sv.inicio = $('#ini').value; sv.fim = $('#fim').value; sv.descricao = $('#desc').value.trim();
+    if (!sv.inicio) { alert('Informe a data de execução ou de início do serviço.'); return; }
+    if (sv.fim && sv.fim < sv.inicio) { alert('O término não pode ser anterior ao início.'); return; }
+    if (sv.fim === sv.inicio) sv.fim = '';
+    await DB.put('servicos', sv);
+    // rascunhos do serviço passam a usar a ART atualizada
+    for (const c of certs) if (c.status !== 'emitido') { c.art = sv.art; await DB.put('certs', c); }
+    toast(isNew ? 'Serviço criado.' : 'Serviço salvo.');
+    location.hash = '#/servico/' + sv.id;
+  };
+  if ($('#del')) $('#del').onclick = async () => {
+    if (certs.length) { alert(`Este serviço tem ${certs.length} certificado(s). Exclua ou mova os certificados antes de excluir o serviço.`); return; }
+    if (confirm('Excluir este serviço?')) { await DB.del('servicos', sv.id); location.hash = '#/pasta/' + cli.id; }
+  };
+}
+
+const pastaState = {}; // filtros e seleção por serviço, mantidos ao voltar de um certificado
+// scope = id do serviço, ou "todos-<idCliente>" para todos os certificados do cliente
+async function viewServico(scope) {
+  const todos = scope.startsWith('todos-');
+  const sv = todos ? null : await DB.get('servicos', scope);
+  const cliId = todos ? scope.slice(6) : sv?.clienteId;
+  const cli = cliId ? await DB.get('clientes', cliId) : null;
+  if (!cli) { location.hash = '#/'; return; }
+  setTitle(todos ? cli.nome : servicoTitulo(sv), 'home');
+  const S = pastaState[scope] || (pastaState[scope] = { q: '', data: '', st: '', sel: new Set() });
+  const load = async () => (await DB.all('certs')).filter(c => todos ? c.clienteId === cliId : c.servicoId === scope);
+  let certs = await load();
+  const svMap = Object.fromEntries((await DB.all('servicos')).map(x => [x.id, x]));
+  main().innerHTML = `
+    <a class="backlink" href="#/pasta/${cli.id}">‹ ${esc(cli.nome)}</a>
+    <div class="card" style="padding:12px 14px">
+      ${todos ? `<b style="font-size:16px">Todos os certificados do cliente</b><div class="muted" style="font-size:13px">${esc(cli.nome)}</div>` : `
+      <div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start">
+        <div><b style="font-size:16px">${esc(sv.descricao || 'Serviço')}</b>
+          <div class="muted" style="font-size:13px">${sv.art ? 'ART ' + esc(sv.art) : 'Sem ART'} · ${esc(periodo(sv))}</div></div>
+        <a class="btn sec sm" href="#/servico-editar/${sv.id}">Editar</a>
+      </div>`}
     </div>
     <div class="card"><h2>Buscar certificado</h2>
       <label>🔍 Equipamento, TAG do equipamento, TAG da válvula, fluido ou setor<input id="q" type="search" value="${esc(S.q)}"></label>
@@ -255,7 +362,7 @@ async function viewPasta(cliId) {
         <button class="btn sm danger" data-act="del">Excluir</button>
       </div>
     </div>
-    <button class="btn yel fab" id="novo">＋ Nova válvula</button>`;
+    ${todos ? '' : '<button class="btn yel fab" id="novo">＋ Nova válvula</button>'}`;
   $('#fSt').value = S.st;
 
   let visible = [];
@@ -281,7 +388,7 @@ async function viewPasta(cliId) {
           <div class="l1">${esc(c.equipamento || 'Equipamento não informado')}${c.tagEquip ? ' · ' + esc(c.tagEquip) : ''}</div>
           <div class="l2">${esc(c.tag || 'Sem TAG')} · ${c.ajuste !== '' && c.ajuste != null ? fmtN(num(c.ajuste)) + ' kgf/cm²' : 'ajuste não informado'}</div>
           <div class="l2">${esc(c.fluido || 'Fluido não informado')} · ${dBR(c.dataCalibracao) || 'sem data'}</div>
-          <div class="l3">${c.numero ? esc(c.numero) + ' ' : ''}${statusTag(c)}</div>
+          <div class="l3">${c.numero ? esc(c.numero) + ' ' : ''}${statusTag(c)}${todos && svMap[c.servicoId] ? ' <span>· ' + esc(svMap[c.servicoId].art ? 'ART ' + svMap[c.servicoId].art : periodo(svMap[c.servicoId])) + '</span>' : ''}</div>
         </div>
         <span class="dot ${c.aprovada === 'NÃO' ? 'bad' : 'ok'}" title="Aprovada? ${esc(c.aprovada || '')}"></span>
       </div>`).join('') : `<p class="muted">${certs.length ? 'Nenhum certificado com esses filtros.' : 'Nenhuma válvula cadastrada. Toque em “Nova válvula”.'}</p>`;
@@ -312,8 +419,9 @@ async function viewPasta(cliId) {
     }
     location.hash = '#/cert/' + card.dataset.id;
   });
-  $('#novo').onclick = async () => {
-    const c = newCert(); c.clienteId = cliId; c.art = cli.art || '';
+  if ($('#novo')) $('#novo').onclick = async () => {
+    const c = newCert(); c.clienteId = cliId; c.servicoId = sv.id; c.art = sv.art || '';
+    const d = today(); if (sv.inicio && (d < sv.inicio || (sv.fim && d > sv.fim))) { c.dataCalibracao = sv.inicio; c.proximaCalibracao = addYears(sv.inicio, 1); }
     await DB.put('certs', c); location.hash = '#/cert/' + c.id;
   };
   $('#bulk').addEventListener('click', async e => {
@@ -325,11 +433,11 @@ async function viewPasta(cliId) {
       if (act === 'emitir') await bulkEmit(selC.filter(c => c.status !== 'emitido'));
       if (act === 'drive') await bulkDrive(emitidos);
       if (act === 'share') await bulkShare(emitidos);
-      if (act === 'zip') await bulkZip(emitidos, cli);
-      if (act === 'xlsx') await exportXlsx(selC, cli);
+      if (act === 'zip') await bulkZip(emitidos, cli, sv);
+      if (act === 'xlsx') await exportXlsx(selC, cli, sv);
       if (act === 'del') { if (!(await bulkDelete(selC))) return; selC.forEach(c => S.sel.delete(c.id)); }
     } catch (err) { console.error(err); alert('Não foi possível concluir: ' + err.message); }
-    certs = (await DB.all('certs')).filter(c => c.clienteId === cliId);
+    certs = await load();
     draw();
   });
   draw();
@@ -381,13 +489,13 @@ function download(blob, name) {
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 30000);
 }
-async function bulkZip(list, cli) {
+async function bulkZip(list, cli, sv) {
   busy('Gerando arquivo .zip…');
   await loadScript('jszip.min.js', 'JSZip');
   const zip = new JSZip();
   for (const f of await selFiles(list)) zip.file(f.name, f);
   const blob = await zip.generateAsync({ type: 'blob' });
-  busy(); download(blob, safeName(`Certificados - ${cli.nome} - ${today()}`) + '.zip');
+  busy(); download(blob, safeName(`Certificados - ${cli.nome}${sv && sv.art ? ' - ART ' + sv.art : ''} - ${today()}`) + '.zip');
 }
 async function bulkDelete(list) {
   const em = list.filter(c => c.status === 'emitido').length;
@@ -400,7 +508,7 @@ async function bulkDelete(list) {
 }
 
 /* ---------- Lista Excel no layout da planilha "I" ---------- */
-async function exportXlsx(list, cli) {
+async function exportXlsx(list, cli, sv) {
   busy('Gerando planilha…');
   await loadScript('exceljs.min.js', 'ExcelJS');
   const rows = [...list].sort((a, b) => (a.numero || 'ZZZ').localeCompare(b.numero || 'ZZZ') || (a.equipamento || '').localeCompare(b.equipamento || ''));
@@ -449,7 +557,7 @@ async function exportXlsx(list, cli) {
   const buf = await wb.xlsx.writeBuffer();
   busy();
   download(new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }),
-    safeName(`Relacao de valvulas - ${cli.nome} - ${today()}`) + '.xlsx');
+    safeName(`Relacao de valvulas - ${cli.nome}${sv && sv.art ? ' - ART ' + sv.art : ''} - ${today()}`) + '.xlsx');
 }
 
 function newCert() {
@@ -458,7 +566,7 @@ function newCert() {
     id: uid(), status: 'rascunho', numero: '', rev: 0, clienteId: '', art: '',
     tag: '', equipamento: '', tagEquip: '', setor: '', fabricante: '', modelo: '', serie: '', entrada: '', saida: '', fluido: '',
     checklist: { corpo: 'A', lacre: 'A', obstrucao: 'A', pressaoLacre: 'A' },
-    recepcao: { pressao: '', naoAbriu: false, obs: '' },
+    recepcao: { pressao: '', obs: '' },
     manutencao: { corpo: false, bocal: false, mola: false, guias: false, haste: false },
     ajuste: '', leituras: ['', '', ''], vedacao: '', vedacaoManual: false, aprovada: 'SIM', observacao: '',
     padraoId: '', dataCalibracao: d, proximaCalibracao: addYears(d, 1), dataEmissao: '',
@@ -483,10 +591,11 @@ function bestPadrao(padroes, ajuste, data) {
 async function viewCert(id) {
   let c = await DB.get('certs', id);
   if (!c) { location.hash = '#/'; return; }
-  const [clientes, padroes, certs] = await Promise.all([DB.all('clientes'), DB.all('padroes'), DB.all('certs')]);
+  const [clientes, padroes, certs, servs] = await Promise.all([DB.all('clientes'), DB.all('padroes'), DB.all('certs'), DB.all('servicos')]);
+  const servsCli = servs.filter(x => x.clienteId === c.clienteId).sort((a, b) => (b.inicio || '').localeCompare(a.inicio || ''));
   const locked = c.status === 'emitido';
   setTitle(c.numero || 'Nova válvula', 'home');
-  const back = c.clienteId ? '#/pasta/' + c.clienteId : '#/';
+  const back = c.servicoId ? '#/servico/' + c.servicoId : c.clienteId ? '#/pasta/' + c.clienteId : '#/';
 
   const inp = (path, label, attrs = '') => `<label>${label}<input name="${path}" value="${esc(getPath(c, path))}" ${attrs} ${locked ? 'disabled' : ''}></label>`;
   const numI = (path, label) => inp(path, label, 'inputmode="decimal" class="num" autocomplete="off"');
@@ -497,12 +606,13 @@ async function viewCert(id) {
   const hist = k => certs.map(x => x[k]);
 
   main().innerHTML = `
-    <a class="backlink" href="${back}">‹ Voltar à pasta do cliente</a>
+    <a class="backlink" href="${back}">‹ Voltar ao serviço</a>
     ${locked ? `<div class="alert ${c.drive?.status === 'enviado' ? 'ok' : 'warn'}">Certificado emitido em ${dBR(c.dataEmissao)}${c.rev ? ' (rev. ' + c.rev + ')' : ''}. ${c.drive?.status === 'enviado' ? 'Arquivo no Drive.' : c.drive?.status === 'erro' ? 'Falha no envio: ' + esc(c.drive.msg || '') : 'Aguardando envio ao Drive.'}</div>` : ''}
     <div class="card"><h2>Solicitante</h2>
-      <label>Cliente<select name="clienteId" ${locked ? 'disabled' : ''}><option value="">Selecione…</option>
-        ${clientes.map(k => `<option value="${k.id}" ${k.id === c.clienteId ? 'selected' : ''}>${esc(k.nome)}</option>`).join('')}</select></label>
-      ${inp('art', 'ART')}
+      <div style="font-weight:650;margin-bottom:8px">${esc(clientes.find(k => k.id === c.clienteId)?.nome || 'Cliente não definido')}</div>
+      <label>Serviço (ART / período)<select name="servicoId" ${locked ? 'disabled' : ''}>
+        ${servsCli.map(x => `<option value="${x.id}" ${x.id === c.servicoId ? 'selected' : ''}>${esc(x.art ? 'ART ' + x.art : 'Sem ART')} · ${esc(periodo(x))}${x.descricao ? ' · ' + esc(x.descricao) : ''}</option>`).join('')}</select></label>
+      ${locked ? `<div class="hint">ART impressa no certificado: ${c.art ? esc(c.art) : 'nenhuma'}</div>` : ''}
     </div>
 
     <div class="card"><h2>Válvula e processo</h2>
@@ -526,8 +636,7 @@ async function viewCert(id) {
     </div>
 
     <div class="card"><h2>Teste de recepção</h2>
-      <div class="row">${numI('recepcao.pressao', 'Pressão de abertura (kgf/cm²)')}
-        <label class="chk" style="border:0;margin-top:22px"><input type="checkbox" name="recepcao.naoAbriu" ${c.recepcao.naoAbriu ? 'checked' : ''} ${locked ? 'disabled' : ''}> Não abriu</label></div>
+      ${numI('recepcao.pressao', 'Pressão de abertura (kgf/cm²)')}
       <label>Obs. do teste de recepção<textarea name="recepcao.obs" ${locked ? 'disabled' : ''}>${esc(c.recepcao.obs)}</textarea></label>
     </div>
 
@@ -614,7 +723,7 @@ async function viewCert(id) {
     }
     $('#dup').onclick = async () => {
       const n = newCert();
-      ['clienteId', 'art', 'equipamento', 'tagEquip', 'setor', 'fabricante', 'modelo', 'entrada', 'saida', 'fluido', 'ajuste', 'padraoId', 'dataCalibracao', 'proximaCalibracao'].forEach(k => n[k] = c[k]);
+      ['clienteId', 'servicoId', 'art', 'equipamento', 'tagEquip', 'setor', 'fabricante', 'modelo', 'entrada', 'saida', 'fluido', 'ajuste', 'padraoId', 'dataCalibracao', 'proximaCalibracao'].forEach(k => n[k] = c[k]);
       await DB.put('certs', n); location.hash = '#/cert/' + n.id; toast('Dados do equipamento copiados. Informe TAG, série e leituras.');
     };
   }
@@ -635,7 +744,7 @@ async function viewCert(id) {
     let v = f.type === 'checkbox' ? f.checked : f.value;
     if (f.name === 'vedacao') c.vedacaoManual = v !== '';
     setPath(c, f.name, v);
-    if (f.name === 'clienteId') { const k = clientes.find(x => x.id === v); if (k && k.art) { c.art = k.art; $('[name="art"]').value = k.art; } }
+    if (f.name === 'servicoId') { const x = servs.find(z => z.id === v); c.art = x ? x.art || '' : ''; }
     if (f.name === 'dataCalibracao') { c.proximaCalibracao = addYears(v, 1); $('[name="proximaCalibracao"]').value = c.proximaCalibracao; }
     if (['ajuste', 'dataCalibracao', 'padraoId'].includes(f.name)) renderPadroes();
     if (f.name === 'ajuste' || f.name.startsWith('leituras') || f.name === 'vedacao') renderCalc();
@@ -669,7 +778,6 @@ function validate(c, cli, p) {
   if (!c.dataCalibracao) e.push('Informe a data da calibração.');
   if (!p) e.push('Selecione o manômetro padrão.');
   else { const w = padraoCheck(p, num(c.ajuste), c.dataCalibracao); if (w) e.push('Manômetro padrão inválido: ' + w + '.'); }
-  if (!c.recepcao.naoAbriu && num(c.recepcao.pressao) === null) e.push('Informe a pressão de abertura do teste de recepção (ou marque “Não abriu”).');
   return e;
 }
 
@@ -717,6 +825,8 @@ async function emitCore(c) {
   const [cli, padroes] = await Promise.all([c.clienteId ? DB.get('clientes', c.clienteId) : null, DB.all('padroes')]);
   let p = padroes.find(x => x.id === c.padraoId) || null;
   if (!p || padraoCheck(p, num(c.ajuste), c.dataCalibracao)) { const b = bestPadrao(padroes, num(c.ajuste), c.dataCalibracao); if (b) { p = b; c.padraoId = b.id; } }
+  const sv = c.servicoId ? await DB.get('servicos', c.servicoId) : null;
+  c.art = sv ? (sv.art || '') : (c.art || '');
   const errs = validate(c, cli, p);
   if (errs.length) return errs;
   if (!c.numero) c.numero = await nextNumber();
@@ -885,7 +995,7 @@ const Drive = (() => {
 /* ======================= Clientes ======================= */
 async function viewClientes() {
   setTitle('Clientes', 'clientes');
-  const [cs, { st }] = await Promise.all([DB.all('clientes'), certStats()]);
+  const [cs, { st }] = await Promise.all([DB.all('clientes').then(withArts), certStats()]);
   cs.sort((a, b) => a.nome.localeCompare(b.nome));
   main().innerHTML = `<input class="search" id="q" type="search" placeholder="🔍 Buscar por nome, cidade, CNPJ, endereço, ART…">
     <div id="list"></div><button class="btn yel fab" id="novo">＋ Cliente</button>`;
@@ -920,7 +1030,6 @@ async function viewCliente(id) {
     <div class="row">${f('cidade', 'Cidade')}${f('uf', 'UF', 'maxlength="2" style="text-transform:uppercase"')}</div>
     <label>Endereço completo (sai no certificado)<textarea name="endereco">${esc(c.endereco)}</textarea></label>
     ${f('contato', 'Contato (nome / telefone)')}
-    ${f('art', 'ART vigente para este cliente')}
     <label>Pasta da empresa no Google Drive (link da pasta dentro de EMPRESAS)<input name="pastaDrive" value="${esc(c.pastaDrive)}" placeholder="https://drive.google.com/drive/folders/…"></label>
     <div class="hint">Os PDFs vão para <b>esta pasta / ${esc((CFG.subpasta || '').replace(/\{ANO\}/gi, 'ano da calibração'))}</b>. Subpastas que não existirem são criadas.</div>
     <label>Logotipo do cliente (opcional, aparece no canto do certificado)<input type="file" accept="image/png,image/jpeg" id="logo"></label>
@@ -999,8 +1108,8 @@ async function viewPadrao(id) {
 
 /* ======================= Configurações ======================= */
 async function exportData() {
-  const [clientes, padroes, certs] = await Promise.all([DB.all('clientes'), DB.all('padroes'), DB.all('certs')]);
-  return { app: 'macseg-campo', versao: 1, exportadoEm: new Date().toISOString(), cfg: CFG, clientes, padroes, certs };
+  const [clientes, padroes, certs, servicos] = await Promise.all([DB.all('clientes'), DB.all('padroes'), DB.all('certs'), DB.all('servicos')]);
+  return { app: 'macseg-campo', versao: 2, exportadoEm: new Date().toISOString(), cfg: CFG, clientes, padroes, certs, servicos };
 }
 async function viewConfig() {
   setTitle('Configurações', 'config');
@@ -1067,6 +1176,7 @@ async function viewConfig() {
       if (!confirm(`Importar ${d.certs.length} certificados, ${d.clientes.length} clientes e ${d.padroes.length} padrões? Registros com o mesmo ID serão substituídos.`)) return;
       for (const x of d.clientes) await DB.put('clientes', x);
       for (const x of d.padroes) await DB.put('padroes', x);
+      for (const x of (d.servicos || [])) await DB.put('servicos', x);
       for (const x of d.certs) await DB.put('certs', x);
       if (d.cfg) { const keepSeq = CFG.seq.ano === d.cfg.seq?.ano ? Math.max(CFG.seq.prox, d.cfg.seq.prox) : CFG.seq.prox; CFG = Object.assign(CFG, d.cfg); CFG.seq.prox = keepSeq; await saveCfg(); }
       toast('Dados importados.'); router();

@@ -163,7 +163,7 @@
     hline(y);
     bar('Teste de Recepção'); y += 5;
     font('normal', 9); txt('Pressão de abertura:', X0 + 1, y + 3.8);
-    txt(c.recepcao.pressao === '' || c.recepcao.pressao == null ? (c.recepcao.naoAbriu ? 'Não abriu' : '-') : fmt(c.recepcao.pressao), X0 + 42, y + 3.8, { align: 'center' });
+    txt(c.recepcao.pressao === '' || c.recepcao.pressao == null ? '' : fmt(c.recepcao.pressao), X0 + 42, y + 3.8, { align: 'center' });
     txt('kgf/cm²', X0 + 55, y + 3.8);
     y += 4.8;
     font('bold', 9); txt('Obs.:', X0 + 1, y + 3.8);

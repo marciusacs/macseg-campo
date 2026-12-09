@@ -1,4 +1,4 @@
-# MACSEG Campo — Válvulas de Segurança (versão 4)
+# MACSEG Campo — Válvulas de Segurança (versão 5)
 
 App de campo (PWA) para emitir o Certificado de Ensaio, Inspeção e Manutenção em Válvula de Segurança e/ou Alívio.
 
@@ -51,11 +51,14 @@ O app pede a permissão completa do Drive. Ela é necessária para gravar dentro
    - Confira os dados do responsável técnico e a numeração (próximo: `CMT-VS-2026-001`).
    - Se quiser, envie a assinatura digitalizada.
    - Informe uma pasta de backup no Drive.
-4. **Certificados > Nova válvula:** preencha e toque em **Finalizar e gerar PDF**.
+4. **Início > cliente > Novo serviço** (ART e período) **> Nova válvula:** preencha e toque em **Finalizar e gerar PDF**.
 
 ## Organização das telas
 - **Início:** para abrir a pasta de trabalho de um cliente, busque pela lupa (nome, cidade ou CNPJ, completo ou em parte) ou escolha na lista. Por aqui também se cadastra um **Novo cliente**.
-- **Pasta de trabalho do cliente:** mostra as válvulas do cliente, emitidas e em rascunho.
+- **Pasta do cliente:** mostra os **serviços** do cliente. Cada serviço tem o nº da ART (opcional) e a data ou o período de execução.
+  - Use **Novo serviço** a cada nova demanda: uma ART por ano ou uma ART por chamado.
+  - Pelo botão **Buscar em todos os certificados do cliente** dá para procurar em todos os serviços de uma vez.
+- **Serviço:** reúne as válvulas daquela ART ou período.
   - Busca por equipamento, TAG do equipamento, TAG da válvula, fluido ou setor.
   - Filtros por data da calibração e por situação.
   - Botão **Nova válvula**.
@@ -67,6 +70,7 @@ O app pede a permissão completa do Drive. Ela é necessária para gravar dentro
     - **Exportar PDFs** (.zip);
     - **Lista Excel**, no layout da planilha "I";
     - **Excluir**.
+  - A ART impressa no certificado é a do serviço. Sem ART, o campo não aparece no certificado.
 - **Clientes:** lista completa, com busca por nome, cidade, CNPJ, endereço ou ART, e edição de cada cliente.
 
 ## Como funciona em campo

@@ -1,5 +1,5 @@
 /* Service worker: guarda o app no aparelho para funcionar sem internet. */
-const VERSION = 'macseg-campo-v4';
+const VERSION = 'macseg-campo-v5';
 const SHELL = [
   './', './index.html', './app.js', './pdf.js', './jspdf.umd.min.js',
   './manifest.webmanifest', './logo-macseg.png',
