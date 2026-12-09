@@ -1,4 +1,4 @@
-# MACSEG Campo — Válvulas de Segurança (versão 3)
+# MACSEG Campo — Válvulas de Segurança (versão 4)
 
 App de campo (PWA) para emitir o Certificado de Ensaio, Inspeção e Manutenção em Válvula de Segurança e/ou Alívio.
 
@@ -52,6 +52,22 @@ O app pede a permissão completa do Drive. Ela é necessária para gravar dentro
    - Se quiser, envie a assinatura digitalizada.
    - Informe uma pasta de backup no Drive.
 4. **Certificados > Nova válvula:** preencha e toque em **Finalizar e gerar PDF**.
+
+## Organização das telas
+- **Início:** para abrir a pasta de trabalho de um cliente, busque pela lupa (nome, cidade ou CNPJ, completo ou em parte) ou escolha na lista. Por aqui também se cadastra um **Novo cliente**.
+- **Pasta de trabalho do cliente:** mostra as válvulas do cliente, emitidas e em rascunho.
+  - Busca por equipamento, TAG do equipamento, TAG da válvula, fluido ou setor.
+  - Filtros por data da calibração e por situação.
+  - Botão **Nova válvula**.
+  - Cada card tem uma bolinha no canto: verde = aprovada, vermelha = reprovada.
+  - Marque as caixas para agir em vários certificados de uma vez:
+    - **Emitir** os rascunhos;
+    - **Salvar no Drive**;
+    - **Compartilhar**;
+    - **Exportar PDFs** (.zip);
+    - **Lista Excel**, no layout da planilha "I";
+    - **Excluir**.
+- **Clientes:** lista completa, com busca por nome, cidade, CNPJ, endereço ou ART, e edição de cada cliente.
 
 ## Como funciona em campo
 - **Rascunhos:** são salvos automaticamente a cada campo preenchido.

@@ -102,11 +102,18 @@ let CFG = null;
 async function loadCfg() {
   const c = await DB.get('kv', 'cfg');
   CFG = Object.assign(structuredClone(DEFAULTS), c || {});
+  // completa cidade/UF de clientes antigos a partir do endereço ("…, CIDADE-UF")
+  for (const k of await DB.all('clientes')) {
+    if (!k.cidade && k.endereco) {
+      const m = k.endereco.match(/,\s*([^,]+?)\s*[-\/]\s*([A-Za-z]{2})\s*$/);
+      if (m) { k.cidade = m[1].toUpperCase(); k.uf = m[2].toUpperCase(); await DB.put('clientes', k); }
+    }
+  }
   if (!c) {
     await DB.put('kv', CFG, 'cfg');
     // dados iniciais retirados da planilha atual
     await DB.put('padroes', { id: uid(), apelido: 'Zurich 0-25', instrumento: 'Manômetro Padrão Analógico', fabricante: 'Zurich', tipo: 'Analógico', serie: 'A33072 / 05 / 2024', faixaMin: 0, faixaMax: 25, resolucao: '0,1', classe: 'A3', certificado: '307089/26', validade: '2027-04-19', ativo: true });
-    await DB.put('clientes', { id: uid(), nome: 'BOI BRASIL - ARAGUAÍNA', endereco: 'ROD BR 153 KM 137 A DIREITA, EST DA AGUA AMARELA, ZONA RURAL, CEP: 77.834-899, ARAGUAÍNA-TO', art: 'TO20260644588', sigla: 'BBARA', pastaDrive: '', logo: '' });
+    await DB.put('clientes', { id: uid(), nome: 'BOI BRASIL - ARAGUAÍNA', cidade: 'ARAGUAÍNA', uf: 'TO', cnpj: '', endereco: 'ROD BR 153 KM 137 A DIREITA, EST DA AGUA AMARELA, ZONA RURAL, CEP: 77.834-899, ARAGUAÍNA-TO', art: 'TO20260644588', sigla: 'BBARA', pastaDrive: '', logo: '' });
   }
   return CFG;
 }
@@ -119,7 +126,8 @@ function setTitle(t, nav) {
   $$('nav a').forEach(a => a.classList.toggle('on', a.dataset.nav === nav));
 }
 const routes = [
-  [/^#?\/?$/, viewCerts],
+  [/^#?\/?$/, viewHome],
+  [/^#\/pasta\/(.+)$/, viewPasta],
   [/^#\/cert\/(.+)$/, viewCert],
   [/^#\/clientes$/, viewClientes],
   [/^#\/cliente\/(.+)$/, viewCliente],
@@ -144,7 +152,7 @@ function updateNet() { const on = navigator.onLine; const n = $('#net'); n.textC
 window.addEventListener('online', () => { updateNet(); Drive.syncPending(true); });
 window.addEventListener('offline', updateNet);
 
-/* ======================= Lista de certificados ======================= */
+/* ======================= Início: busca de clientes ======================= */
 function statusTag(c) {
   if (c.status !== 'emitido') return '<span class="tag draft">Rascunho</span>';
   const d = c.drive?.status;
@@ -152,54 +160,296 @@ function statusTag(c) {
   if (d === 'erro') return '<span class="tag err">Erro envio</span>';
   return '<span class="tag pend">Envio pendente</span>';
 }
-async function viewCerts() {
-  setTitle('Certificados', 'certs');
-  const [certs, clientes] = await Promise.all([DB.all('certs'), DB.all('clientes')]);
-  const cmap = Object.fromEntries(clientes.map(c => [c.id, c]));
-  certs.sort((a, b) => (b.atualizadoEm || '').localeCompare(a.atualizadoEm || ''));
+const onlyDigits = v => String(v || '').replace(/\D/g, '');
+function clienteMatch(k, q) {
+  if (!q) return true;
+  const txt = [k.nome, k.cidade, k.uf, k.cnpj, k.endereco, k.sigla, k.art, k.contato].join(' ').toLowerCase();
+  const nq = q.toLowerCase().trim();
+  if (txt.includes(nq)) return true;
+  const dq = onlyDigits(q);
+  return dq.length >= 3 && onlyDigits(k.cnpj).includes(dq);
+}
+function clienteCard(k, stats) {
+  const st = stats[k.id] || { total: 0, rasc: 0, pend: 0, ult: '' };
+  return `<div class="list-item" data-id="${k.id}"><div class="grow">
+    <b>${esc(k.nome)}</b>
+    <small>${esc([k.cidade, k.uf].filter(Boolean).join(' - ') || k.endereco || '')}${k.cnpj ? ' · CNPJ ' + esc(k.cnpj) : ''}</small>
+    <small>${st.total} válvula(s) · ${st.rasc} rascunho(s)${st.pend ? ' · <span style="color:#7a5a00">' + st.pend + ' p/ enviar</span>' : ''}${st.ult ? ' · última calibração ' + dBR(st.ult) : ''}</small>
+  </div><span style="font-size:22px;color:var(--muted)">›</span></div>`;
+}
+async function certStats() {
+  const certs = await DB.all('certs'); const st = {};
+  certs.forEach(c => {
+    const s = st[c.clienteId] || (st[c.clienteId] = { total: 0, rasc: 0, pend: 0, ult: '' });
+    s.total++; if (c.status !== 'emitido') s.rasc++; else if (c.drive?.status !== 'enviado') s.pend++;
+    if ((c.dataCalibracao || '') > s.ult) s.ult = c.dataCalibracao;
+  });
+  return { certs, st };
+}
+async function viewHome() {
+  setTitle('Início', 'home');
+  const [clientes, { certs, st }] = await Promise.all([DB.all('clientes'), certStats()]);
+  clientes.sort((a, b) => a.nome.localeCompare(b.nome));
   const pend = certs.filter(c => c.status === 'emitido' && c.drive?.status !== 'enviado').length;
   main().innerHTML = `
     ${pend ? `<div class="alert warn" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-      <span>${pend} certificado(s) aguardando envio ao Drive.</span>
-      <button class="btn sm" id="syncNow">Enviar agora</button></div>` : ''}
-    <input class="search" id="q" placeholder="Buscar por nº, TAG, equipamento, cliente…">
-    <div class="row" style="margin-bottom:10px">
-      <select id="fCli"><option value="">Todos os clientes</option>${clientes.map(c => `<option value="${c.id}">${esc(c.nome)}</option>`).join('')}</select>
-      <select id="fSt"><option value="">Todos os status</option><option value="rascunho">Rascunhos</option><option value="pend">Envio pendente</option><option value="enviado">No Drive</option></select>
+      <span>${pend} certificado(s) aguardando envio ao Drive.</span><button class="btn sm" id="syncNow">Enviar agora</button></div>` : ''}
+    <div class="card"><h2>Abrir pasta de trabalho</h2>
+      <label>🔍 Buscar cliente<input id="q" type="search" placeholder="Nome, cidade, CNPJ…"></label>
+      <label>ou selecione na lista<select id="sel"><option value="">Selecione o cliente…</option>
+        ${clientes.map(k => `<option value="${k.id}">${esc(k.nome)}</option>`).join('')}</select></label>
+      <button class="btn yel block" id="novoCli">＋ Novo cliente</button>
     </div>
-    <div id="list"></div>
-    <div class="actions" style="margin-top:12px"><button class="btn sec sm" id="csv">Exportar relação (CSV)</button></div>
-    <button class="btn yel fab" id="novo">＋ Nova válvula</button>`;
+    <div id="list"></div>`;
   const draw = () => {
-    const q = $('#q').value.toLowerCase().trim(), fc = $('#fCli').value, fs = $('#fSt').value;
-    const rows = certs.filter(c => {
-      if (fc && c.clienteId !== fc) return false;
-      if (fs === 'rascunho' && c.status === 'emitido') return false;
-      if (fs === 'pend' && !(c.status === 'emitido' && c.drive?.status !== 'enviado')) return false;
-      if (fs === 'enviado' && c.drive?.status !== 'enviado') return false;
-      if (!q) return true;
-      return [c.numero, c.tag, c.equipamento, c.tagEquip, c.serie, cmap[c.clienteId]?.nome].join(' ').toLowerCase().includes(q);
-    });
-    $('#list').innerHTML = rows.length ? rows.map(c => `
-      <div class="list-item" data-id="${c.id}">
-        <div class="grow">
-          <b>${esc(c.numero || 'Sem número')} · ${esc(c.tag || 'sem TAG')}</b>
-          <small>${esc(c.equipamento || '—')} ${c.tagEquip ? '(' + esc(c.tagEquip) + ')' : ''} · ${fmtN(c.ajuste)} kgf/cm²</small>
-          <small>${esc(cmap[c.clienteId]?.nome || 'Sem cliente')} · ${dBR(c.dataCalibracao)}</small>
-        </div>${statusTag(c)}
-      </div>`).join('') : '<p class="muted">Nenhum certificado. Toque em “Nova válvula”.</p>';
+    const q = $('#q').value;
+    const rows = clientes.filter(k => clienteMatch(k, q));
+    $('#list').innerHTML = rows.length ? rows.map(k => clienteCard(k, st)).join('') : '<p class="muted">Nenhum cliente encontrado.</p>';
   };
-  ['q', 'fCli', 'fSt'].forEach(id => $('#' + id).addEventListener('input', draw));
-  $('#list').addEventListener('click', e => { const it = e.target.closest('.list-item'); if (it) location.hash = '#/cert/' + it.dataset.id; });
-  $('#novo').onclick = async () => {
-    const c = newCert();
-    const last = certs.find(x => x.clienteId) || (clientes.length === 1 ? { clienteId: clientes[0].id } : null);
-    if (last) { c.clienteId = last.clienteId; c.art = cmap[last.clienteId]?.art || ''; }
-    await DB.put('certs', c); location.hash = '#/cert/' + c.id;
-  };
-  $('#csv').onclick = () => exportCSV(certs, cmap, $('#fCli').value);
+  $('#q').addEventListener('input', draw);
+  $('#sel').onchange = e => { if (e.target.value) location.hash = '#/pasta/' + e.target.value; };
+  $('#list').onclick = e => { const it = e.target.closest('.list-item'); if (it) location.hash = '#/pasta/' + it.dataset.id; };
+  $('#novoCli').onclick = () => { location.hash = '#/cliente/novo'; };
   if ($('#syncNow')) $('#syncNow').onclick = () => Drive.syncPending(false).then(() => router());
   draw();
+}
+
+/* ======================= Pasta de trabalho do cliente ======================= */
+const pastaState = {}; // filtros e seleção por cliente, mantidos ao voltar de um certificado
+async function viewPasta(cliId) {
+  const cli = await DB.get('clientes', cliId);
+  if (!cli) { location.hash = '#/'; return; }
+  setTitle(cli.nome, 'home');
+  const S = pastaState[cliId] || (pastaState[cliId] = { q: '', data: '', st: '', sel: new Set() });
+  let certs = (await DB.all('certs')).filter(c => c.clienteId === cliId);
+  main().innerHTML = `
+    <div class="card" style="padding:12px 14px">
+      <div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start">
+        <div><b style="font-size:16px">${esc(cli.nome)}</b>
+          <div class="muted" style="font-size:13px">${esc([cli.cidade, cli.uf].filter(Boolean).join(' - '))}${cli.cnpj ? ' · CNPJ ' + esc(cli.cnpj) : ''}${cli.art ? ' · ART ' + esc(cli.art) : ''}</div></div>
+        <a class="btn sec sm" href="#/cliente/${cli.id}">Editar</a>
+      </div>
+    </div>
+    <div class="card"><h2>Buscar certificado</h2>
+      <label>🔍 Equipamento, TAG do equipamento, TAG da válvula, fluido ou setor<input id="q" type="search" value="${esc(S.q)}"></label>
+      <div class="row">
+        <label>Data da calibração<input id="fData" type="date" value="${esc(S.data)}"></label>
+        <label>Situação<select id="fSt">
+          <option value="">Todos</option><option value="rascunho">Rascunhos</option><option value="emitido">Emitidos</option>
+          <option value="pend">Envio pendente</option><option value="SIM">Aprovadas</option><option value="NÃO">Reprovadas</option></select></label>
+      </div>
+      <button class="btn sec sm" id="limpar">Limpar filtros</button>
+    </div>
+    <div class="selbar">
+      <label class="chk" style="border:0;padding:0;flex:1"><input type="checkbox" id="selAll"> <span id="selInfo">Selecionar todos</span></label>
+    </div>
+    <div id="list"></div>
+    <div class="bulk" id="bulk">
+      <div class="bulk-info" id="bulkInfo"></div>
+      <div class="bulk-acts">
+        <button class="btn sm yel" data-act="emitir">Emitir</button>
+        <button class="btn sm" data-act="drive">Salvar no Drive</button>
+        <button class="btn sm" data-act="share">Compartilhar</button>
+        <button class="btn sm" data-act="zip">Exportar PDFs</button>
+        <button class="btn sm" data-act="xlsx">Lista Excel</button>
+        <button class="btn sm danger" data-act="del">Excluir</button>
+      </div>
+    </div>
+    <button class="btn yel fab" id="novo">＋ Nova válvula</button>`;
+  $('#fSt').value = S.st;
+
+  let visible = [];
+  const filt = c => {
+    if (S.data && c.dataCalibracao !== S.data) return false;
+    if (S.st === 'rascunho' && c.status === 'emitido') return false;
+    if (S.st === 'emitido' && c.status !== 'emitido') return false;
+    if (S.st === 'pend' && !(c.status === 'emitido' && c.drive?.status !== 'enviado')) return false;
+    if ((S.st === 'SIM' || S.st === 'NÃO') && c.aprovada !== S.st) return false;
+    if (!S.q) return true;
+    const q = S.q.toLowerCase().trim();
+    return [c.equipamento, c.tagEquip, c.tag, c.fluido, c.setor, c.numero, c.serie].join(' ').toLowerCase().includes(q);
+  };
+  function draw() {
+    // remove da seleção o que não existe mais
+    S.sel.forEach(id => { if (!certs.find(c => c.id === id)) S.sel.delete(id); });
+    visible = certs.filter(filt).sort((a, b) =>
+      (a.equipamento || '').localeCompare(b.equipamento || '') || (a.tagEquip || '').localeCompare(b.tagEquip || '') || (a.tag || '').localeCompare(b.tag || ''));
+    $('#list').innerHTML = visible.length ? visible.map(c => `
+      <div class="vcard ${S.sel.has(c.id) ? 'sel' : ''}" data-id="${c.id}">
+        <input type="checkbox" class="vchk" ${S.sel.has(c.id) ? 'checked' : ''} aria-label="Selecionar">
+        <div class="grow">
+          <div class="l1">${esc(c.equipamento || 'Equipamento não informado')}${c.tagEquip ? ' · ' + esc(c.tagEquip) : ''}</div>
+          <div class="l2">${esc(c.tag || 'Sem TAG')} · ${c.ajuste !== '' && c.ajuste != null ? fmtN(num(c.ajuste)) + ' kgf/cm²' : 'ajuste não informado'}</div>
+          <div class="l2">${esc(c.fluido || 'Fluido não informado')} · ${dBR(c.dataCalibracao) || 'sem data'}</div>
+          <div class="l3">${c.numero ? esc(c.numero) + ' ' : ''}${statusTag(c)}</div>
+        </div>
+        <span class="dot ${c.aprovada === 'NÃO' ? 'bad' : 'ok'}" title="Aprovada? ${esc(c.aprovada || '')}"></span>
+      </div>`).join('') : `<p class="muted">${certs.length ? 'Nenhum certificado com esses filtros.' : 'Nenhuma válvula cadastrada. Toque em “Nova válvula”.'}</p>`;
+    updBulk();
+  }
+  function updBulk() {
+    const n = S.sel.size, selC = certs.filter(c => S.sel.has(c.id));
+    const rasc = selC.filter(c => c.status !== 'emitido').length, emit = n - rasc;
+    $('#bulk').classList.toggle('on', n > 0);
+    $('#bulkInfo').textContent = `${n} selecionado(s): ${emit} emitido(s), ${rasc} rascunho(s)`;
+    $('[data-act="emitir"]').disabled = !rasc;
+    ['drive', 'share', 'zip'].forEach(a => $(`[data-act="${a}"]`).disabled = !emit);
+    const visSel = visible.filter(c => S.sel.has(c.id)).length;
+    $('#selAll').checked = visible.length > 0 && visSel === visible.length;
+    $('#selAll').indeterminate = visSel > 0 && visSel < visible.length;
+    $('#selInfo').textContent = visible.length ? `Selecionar todos (${visible.length})` : 'Selecionar todos';
+  }
+  $('#q').addEventListener('input', e => { S.q = e.target.value; draw(); });
+  $('#fData').addEventListener('input', e => { S.data = e.target.value; draw(); });
+  $('#fSt').addEventListener('input', e => { S.st = e.target.value; draw(); });
+  $('#limpar').onclick = () => { S.q = S.data = S.st = ''; $('#q').value = ''; $('#fData').value = ''; $('#fSt').value = ''; draw(); };
+  $('#selAll').onchange = e => { visible.forEach(c => e.target.checked ? S.sel.add(c.id) : S.sel.delete(c.id)); draw(); };
+  $('#list').addEventListener('click', e => {
+    const card = e.target.closest('.vcard'); if (!card) return;
+    if (e.target.classList.contains('vchk')) {
+      e.target.checked ? S.sel.add(card.dataset.id) : S.sel.delete(card.dataset.id);
+      card.classList.toggle('sel', e.target.checked); updBulk(); return;
+    }
+    location.hash = '#/cert/' + card.dataset.id;
+  });
+  $('#novo').onclick = async () => {
+    const c = newCert(); c.clienteId = cliId; c.art = cli.art || '';
+    await DB.put('certs', c); location.hash = '#/cert/' + c.id;
+  };
+  $('#bulk').addEventListener('click', async e => {
+    const b = e.target.closest('[data-act]'); if (!b || b.disabled) return;
+    const selC = certs.filter(c => S.sel.has(c.id));
+    const emitidos = selC.filter(c => c.status === 'emitido');
+    const act = b.dataset.act;
+    try {
+      if (act === 'emitir') await bulkEmit(selC.filter(c => c.status !== 'emitido'));
+      if (act === 'drive') await bulkDrive(emitidos);
+      if (act === 'share') await bulkShare(emitidos);
+      if (act === 'zip') await bulkZip(emitidos, cli);
+      if (act === 'xlsx') await exportXlsx(selC, cli);
+      if (act === 'del') { if (!(await bulkDelete(selC))) return; selC.forEach(c => S.sel.delete(c.id)); }
+    } catch (err) { console.error(err); alert('Não foi possível concluir: ' + err.message); }
+    certs = (await DB.all('certs')).filter(c => c.clienteId === cliId);
+    draw();
+  });
+  draw();
+}
+
+/* ---------- ações em lote ---------- */
+function busy(msg) {
+  let el = $('#busy');
+  if (!msg) { if (el) el.remove(); return; }
+  if (!el) { el = document.createElement('div'); el.id = 'busy'; el.className = 'busy'; document.body.appendChild(el); }
+  el.textContent = msg;
+}
+async function bulkEmit(list) {
+  if (!confirm(`Emitir ${list.length} certificado(s)? Cada um recebe o próximo número da sequência.`)) return;
+  const ok = [], fail = [];
+  for (let i = 0; i < list.length; i++) {
+    busy(`Emitindo ${i + 1} de ${list.length}…`);
+    const c = await DB.get('certs', list[i].id);
+    const errs = await emitCore(c);
+    (errs.length ? fail : ok).push(errs.length ? `${c.tag || c.equipamento || 'Sem TAG'}: ${errs.join(' ')}` : c.numero);
+  }
+  busy();
+  alert(`${ok.length} emitido(s)${ok.length ? ': ' + ok.join(', ') : ''}.` + (fail.length ? `\n\n${fail.length} não emitido(s):\n• ${fail.join('\n• ')}` : ''));
+  if (ok.length && navigator.onLine) Drive.syncPending(true);
+}
+async function bulkDrive(list) {
+  let ok = 0;
+  for (let i = 0; i < list.length; i++) {
+    busy(`Enviando ao Drive ${i + 1} de ${list.length}…`);
+    if (await Drive.upload(list[i].id, i > 0)) ok++; else if (i === 0) break; // se o primeiro falhar (login/rede), para
+  }
+  busy(); toast(`${ok} de ${list.length} enviado(s) ao Drive.`, 3500);
+}
+async function selFiles(list) {
+  const files = [];
+  for (const c of list) { const b = await getPdf(c); files.push(new File([b], c.arquivo || pdfName(c), { type: 'application/pdf' })); }
+  return files;
+}
+async function bulkShare(list) {
+  busy('Preparando arquivos…'); const files = await selFiles(list); busy();
+  if (navigator.canShare && navigator.canShare({ files })) { try { await navigator.share({ files, title: `${files.length} certificado(s)` }); } catch (_) { } }
+  else { toast('Este aparelho não permite compartilhar vários arquivos. Use “Exportar PDFs”.', 4000); }
+}
+function loadScript(src, globalName) {
+  if (window[globalName]) return Promise.resolve();
+  return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error('Falha ao carregar ' + src)); document.head.appendChild(s); });
+}
+function download(blob, name) {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+}
+async function bulkZip(list, cli) {
+  busy('Gerando arquivo .zip…');
+  await loadScript('jszip.min.js', 'JSZip');
+  const zip = new JSZip();
+  for (const f of await selFiles(list)) zip.file(f.name, f);
+  const blob = await zip.generateAsync({ type: 'blob' });
+  busy(); download(blob, safeName(`Certificados - ${cli.nome} - ${today()}`) + '.zip');
+}
+async function bulkDelete(list) {
+  const em = list.filter(c => c.status === 'emitido').length;
+  let msg = `Excluir ${list.length} cadastro(s)?`;
+  if (em) msg += `\n\nAtenção: ${em} já foi(ram) emitido(s). Os números não serão reutilizados e os PDFs já enviados ao Drive NÃO serão apagados de lá.`;
+  if (!confirm(msg)) return false;
+  for (const c of list) { await DB.del('certs', c.id); await DB.del('pdfs', c.id); }
+  toast(`${list.length} cadastro(s) excluído(s).`);
+  return true;
+}
+
+/* ---------- Lista Excel no layout da planilha "I" ---------- */
+async function exportXlsx(list, cli) {
+  busy('Gerando planilha…');
+  await loadScript('exceljs.min.js', 'ExcelJS');
+  const rows = [...list].sort((a, b) => (a.numero || 'ZZZ').localeCompare(b.numero || 'ZZZ') || (a.equipamento || '').localeCompare(b.equipamento || ''));
+  const wb = new ExcelJS.Workbook(); wb.creator = 'MACSEG Campo';
+  const ws = wb.addWorksheet('I', {
+    pageSetup: { paperSize: 9, orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0, horizontalCentered: true, margins: { left: 0.25, right: 0.25, top: 0.75, bottom: 0.75, header: 0.3, footer: 0.3 }, printTitlesRow: '1:1' },
+  });
+  const widths = [13.11, 21.66, 37, 19, 36.33, 26.44, 18, 18.33, 7.89, 2.66, 7.89, 14.11, 21.55, 14.11];
+  // a coluna A fica mais larga porque o número novo (CMT-VS-2026-001) é maior que o antigo
+  widths[0] = 24;
+  ws.columns = widths.map(w => ({ width: w }));
+  const thin = { style: 'thin', color: { argb: 'FF000000' } }, med = { style: 'medium', color: { argb: 'FF000000' } };
+  const head = ['Nº do Certif.', 'TAG PSV/\nPRV', 'Equipamento', 'TAG EQUIP.', 'Setor', 'Marca/Fabricante', 'Modelo', 'Nº Série', 'Dimensões', '', '', 'Pressão  de Ajuste (kgf/cm²)', 'Data do Ensaio', 'STATUS'];
+  const h = ws.getRow(1); h.values = head; h.height = 57;
+  ws.mergeCells('I1:K1');
+  h.eachCell({ includeEmpty: true }, (cell, col) => {
+    if (col > 14) return;
+    cell.font = { name: 'Arial', size: col === 14 ? 12 : 14, bold: true };
+    cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF2F2F2' } };
+    cell.border = { top: med, bottom: thin, left: col === 1 ? med : thin, right: col === 14 ? med : thin };
+  });
+  rows.forEach((c, i) => {
+    const r = ws.getRow(i + 2);
+    const ni = v => (v && String(v).trim()) ? v : 'Não informado';
+    const dt = c.dataCalibracao ? (([y, m, d]) => new Date(Date.UTC(y, m - 1, d)))(c.dataCalibracao.split('-').map(Number)) : '';
+    r.values = [c.numero || 'Rascunho', c.tag || '', c.equipamento || '', c.tagEquip || '', c.setor || '', ni(c.fabricante), ni(c.modelo), ni(c.serie),
+      c.entrada || '', (c.entrada || c.saida) ? 'x' : '', c.saida || '', num(c.ajuste) ?? '', dt, c.status !== 'emitido' ? 'Rascunho' : c.aprovada === 'NÃO' ? 'Reprovada' : 'Aprovada'];
+    r.height = 24;
+    for (let col = 1; col <= 14; col++) {
+      const cell = r.getCell(col);
+      cell.font = { name: 'Arial', size: 12, bold: col === 14, color: col === 14 && c.aprovada === 'NÃO' ? { argb: 'FFC00000' } : undefined };
+      cell.alignment = { vertical: 'middle', horizontal: col === 9 || col === 10 ? 'right' : col === 11 ? 'left' : 'center', wrapText: col === 3 || col === 5 };
+      const last = i === rows.length - 1;
+      cell.border = {
+        top: thin, bottom: last ? med : thin,
+        left: col === 1 ? med : (col === 10 || col === 11) ? undefined : thin,
+        right: col === 14 ? med : (col === 9 || col === 10) ? undefined : thin
+      };
+    }
+    r.getCell(12).numFmt = '0.00';
+    r.getCell(13).numFmt = 'dd/mm/yyyy';
+  });
+  ws.autoFilter = { from: 'A1', to: { row: Math.max(1, rows.length + 1), column: 14 } };
+  ws.views = [{ state: 'frozen', ySplit: 1 }];
+  const buf = await wb.xlsx.writeBuffer();
+  busy();
+  download(new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }),
+    safeName(`Relacao de valvulas - ${cli.nome} - ${today()}`) + '.xlsx');
 }
 
 function newCert() {
@@ -214,17 +464,6 @@ function newCert() {
     padraoId: '', dataCalibracao: d, proximaCalibracao: addYears(d, 1), dataEmissao: '',
     drive: { status: 'nao' }, criadoEm: new Date().toISOString(), atualizadoEm: new Date().toISOString()
   };
-}
-
-function exportCSV(certs, cmap, cliId) {
-  const rows = certs.filter(c => c.status === 'emitido' && (!cliId || c.clienteId === cliId))
-    .sort((a, b) => a.numero.localeCompare(b.numero));
-  const H = ['Nº do Certificado', 'TAG PSV', 'Equipamento', 'TAG Equip.', 'Setor', 'Fabricante', 'Modelo', 'Nº Série', 'Entrada', 'Saída', 'Pressão de Ajuste (kgf/cm²)', 'Data do Ensaio', 'Próxima Calibração', 'Status', 'Cliente'];
-  const q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
-  const lines = [H.map(q).join(';')].concat(rows.map(c => [c.numero, c.tag, c.equipamento, c.tagEquip, c.setor, c.fabricante || 'Não informado', c.modelo || 'Não informado', c.serie || 'Não informado', c.entrada, c.saida, fmtN(c.ajuste), dBR(c.dataCalibracao), dBR(c.proximaCalibracao), c.aprovada === 'SIM' ? 'Aprovada' : 'Reprovada', cmap[c.clienteId]?.nome].map(q).join(';')));
-  const blob = new Blob(['﻿' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
-  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `Relacao de valvulas ${today()}.csv`; a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
 
 /* ======================= Formulário do certificado ======================= */
@@ -246,7 +485,8 @@ async function viewCert(id) {
   if (!c) { location.hash = '#/'; return; }
   const [clientes, padroes, certs] = await Promise.all([DB.all('clientes'), DB.all('padroes'), DB.all('certs')]);
   const locked = c.status === 'emitido';
-  setTitle(c.numero || 'Nova válvula', 'certs');
+  setTitle(c.numero || 'Nova válvula', 'home');
+  const back = c.clienteId ? '#/pasta/' + c.clienteId : '#/';
 
   const inp = (path, label, attrs = '') => `<label>${label}<input name="${path}" value="${esc(getPath(c, path))}" ${attrs} ${locked ? 'disabled' : ''}></label>`;
   const numI = (path, label) => inp(path, label, 'inputmode="decimal" class="num" autocomplete="off"');
@@ -257,6 +497,7 @@ async function viewCert(id) {
   const hist = k => certs.map(x => x[k]);
 
   main().innerHTML = `
+    <a class="backlink" href="${back}">‹ Voltar à pasta do cliente</a>
     ${locked ? `<div class="alert ${c.drive?.status === 'enviado' ? 'ok' : 'warn'}">Certificado emitido em ${dBR(c.dataEmissao)}${c.rev ? ' (rev. ' + c.rev + ')' : ''}. ${c.drive?.status === 'enviado' ? 'Arquivo no Drive.' : c.drive?.status === 'erro' ? 'Falha no envio: ' + esc(c.drive.msg || '') : 'Aguardando envio ao Drive.'}</div>` : ''}
     <div class="card"><h2>Solicitante</h2>
       <label>Cliente<select name="clienteId" ${locked ? 'disabled' : ''}><option value="">Selecione…</option>
@@ -356,7 +597,7 @@ async function viewCert(id) {
       a.innerHTML = `<button class="btn yel block" id="emit">Finalizar e gerar PDF</button>
         <button class="btn sec sm" id="dup">Duplicar</button>${c.numero ? '' : '<button class="btn danger sm" id="del">Excluir rascunho</button>'}`;
       $('#emit').onclick = () => emit(c);
-      if ($('#del')) $('#del').onclick = async () => { if (confirm('Excluir este rascunho?')) { await DB.del('certs', c.id); location.hash = '#/'; } };
+      if ($('#del')) $('#del').onclick = async () => { if (confirm('Excluir este rascunho?')) { await DB.del('certs', c.id); location.hash = back; } };
     } else {
       a.innerHTML = `<button class="btn block" id="open">Abrir PDF</button>
         <button class="btn sec sm" id="share">Compartilhar</button>
@@ -471,10 +712,13 @@ async function buildPdf(c) {
 
 function pdfName(c) { return safeName(`${c.numero} - ${c.tag || c.serie || 'PSV'} - ${c.tagEquip || c.equipamento || ''}`).replace(/ - $/, '') + '.pdf'; }
 
-async function emit(c) {
-  const [cli, p] = await Promise.all([c.clienteId ? DB.get('clientes', c.clienteId) : null, c.padraoId ? DB.get('padroes', c.padraoId) : null]);
+// emite um rascunho: valida, numera, gera o PDF. Retorna lista de erros (vazia = emitido)
+async function emitCore(c) {
+  const [cli, padroes] = await Promise.all([c.clienteId ? DB.get('clientes', c.clienteId) : null, DB.all('padroes')]);
+  let p = padroes.find(x => x.id === c.padraoId) || null;
+  if (!p || padraoCheck(p, num(c.ajuste), c.dataCalibracao)) { const b = bestPadrao(padroes, num(c.ajuste), c.dataCalibracao); if (b) { p = b; c.padraoId = b.id; } }
   const errs = validate(c, cli, p);
-  if (errs.length) { alert('Antes de finalizar:\n\n• ' + errs.join('\n• ')); return; }
+  if (errs.length) return errs;
   if (!c.numero) c.numero = await nextNumber();
   if (c.reabrindo) { c.rev = (c.rev || 0) + 1; delete c.reabrindo; }
   c.clienteSnapshot = { nome: cli.nome, endereco: cli.endereco, logo: cli.logo || '' };
@@ -487,8 +731,13 @@ async function emit(c) {
   try {
     const blob = await buildPdf(c);
     await DB.put('pdfs', blob, c.id);
-  } catch (err) { console.error(err); alert('Erro ao gerar o PDF: ' + err.message); c.status = 'rascunho'; await DB.put('certs', c); return; }
+  } catch (err) { console.error(err); c.status = 'rascunho'; await DB.put('certs', c); return ['Erro ao gerar o PDF: ' + err.message]; }
   await DB.put('certs', c);
+  return [];
+}
+async function emit(c) {
+  const errs = await emitCore(c);
+  if (errs.length) { alert('Antes de finalizar:\n\n• ' + errs.join('\n• ')); return; }
   toast(`${c.numero} emitido.`);
   await router();
   if (navigator.onLine) Drive.upload(c.id, true).then(router);
@@ -636,33 +885,58 @@ const Drive = (() => {
 /* ======================= Clientes ======================= */
 async function viewClientes() {
   setTitle('Clientes', 'clientes');
-  const cs = (await DB.all('clientes')).sort((a, b) => a.nome.localeCompare(b.nome));
-  main().innerHTML = `<div id="list">${cs.map(c => `<div class="list-item" data-id="${c.id}"><div class="grow"><b>${esc(c.nome)}</b>
-    <small>${esc(c.endereco)}</small><small>${c.pastaDrive ? 'Pasta do Drive configurada' : '<span style="color:var(--bad)">Sem pasta do Drive</span>'}</small></div></div>`).join('') || '<p class="muted">Nenhum cliente.</p>'}</div>
-    <button class="btn yel fab" id="novo">＋ Cliente</button>`;
+  const [cs, { st }] = await Promise.all([DB.all('clientes'), certStats()]);
+  cs.sort((a, b) => a.nome.localeCompare(b.nome));
+  main().innerHTML = `<input class="search" id="q" type="search" placeholder="🔍 Buscar por nome, cidade, CNPJ, endereço, ART…">
+    <div id="list"></div><button class="btn yel fab" id="novo">＋ Cliente</button>`;
+  const draw = () => {
+    const rows = cs.filter(k => clienteMatch(k, $('#q').value));
+    $('#list').innerHTML = rows.length ? rows.map(k => `<div class="list-item" data-id="${k.id}"><div class="grow"><b>${esc(k.nome)}</b>
+      <small>${esc([k.cidade, k.uf].filter(Boolean).join(' - '))}${k.cnpj ? ' · CNPJ ' + esc(k.cnpj) : ''}</small>
+      <small>${esc(k.endereco || '')}</small>
+      <small>${(st[k.id]?.total || 0)} válvula(s) · ${k.pastaDrive ? 'Pasta do Drive configurada' : '<span style="color:var(--bad)">Sem pasta do Drive</span>'}</small></div>
+      <span class="btn sec sm">Editar</span></div>`).join('') : '<p class="muted">Nenhum cliente encontrado.</p>';
+  };
+  $('#q').addEventListener('input', draw);
   $('#list').onclick = e => { const it = e.target.closest('.list-item'); if (it) location.hash = '#/cliente/' + it.dataset.id; };
   $('#novo').onclick = () => { location.hash = '#/cliente/novo'; };
+  draw();
+}
+function fmtCnpj(v) {
+  const d = onlyDigits(v);
+  if (d.length === 14) return d.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, '$1.$2.$3/$4-$5');
+  if (d.length === 11) return d.replace(/^(\d{3})(\d{3})(\d{3})(\d{2})$/, '$1.$2.$3-$4');
+  return v;
 }
 async function viewCliente(id) {
-  setTitle('Cliente', 'clientes');
-  const c = id === 'novo' ? { id: uid(), nome: '', endereco: '', art: '', pastaDrive: '', logo: '' } : await DB.get('clientes', id);
+  setTitle(id === 'novo' ? 'Novo cliente' : 'Cliente', 'clientes');
+  const isNew = id === 'novo';
+  const c = isNew ? { id: uid(), nome: '', cnpj: '', cidade: '', uf: '', endereco: '', contato: '', art: '', sigla: '', pastaDrive: '', logo: '' } : await DB.get('clientes', id);
   if (!c) { location.hash = '#/clientes'; return; }
+  const f = (k, l, a = '') => `<label>${l}<input name="${k}" value="${esc(c[k] || '')}" ${a}></label>`;
   main().innerHTML = `<div class="card">
-    <label>Nome / razão social<input name="nome" value="${esc(c.nome)}"></label>
-    <label>Endereço<textarea name="endereco">${esc(c.endereco)}</textarea></label>
-    <label>ART vigente para este cliente<input name="art" value="${esc(c.art)}"></label>
+    ${f('nome', 'Nome / razão social *')}
+    <div class="row">${f('cnpj', 'CNPJ', 'inputmode="numeric"')}${f('sigla', 'Sigla (opcional)')}</div>
+    <div class="row">${f('cidade', 'Cidade')}${f('uf', 'UF', 'maxlength="2" style="text-transform:uppercase"')}</div>
+    <label>Endereço completo (sai no certificado)<textarea name="endereco">${esc(c.endereco)}</textarea></label>
+    ${f('contato', 'Contato (nome / telefone)')}
+    ${f('art', 'ART vigente para este cliente')}
     <label>Pasta da empresa no Google Drive (link da pasta dentro de EMPRESAS)<input name="pastaDrive" value="${esc(c.pastaDrive)}" placeholder="https://drive.google.com/drive/folders/…"></label>
     <div class="hint">Os PDFs vão para <b>esta pasta / ${esc((CFG.subpasta || '').replace(/\{ANO\}/gi, 'ano da calibração'))}</b>. Subpastas que não existirem são criadas.</div>
     <label>Logotipo do cliente (opcional, aparece no canto do certificado)<input type="file" accept="image/png,image/jpeg" id="logo"></label>
     ${c.logo ? `<img class="imgprev" src="${c.logo}"><button class="btn danger sm" id="rmLogo">Remover logotipo</button>` : ''}
   </div>
-  <div class="actions"><button class="btn block" id="save">Salvar</button>${id !== 'novo' ? '<button class="btn danger sm" id="del">Excluir</button>' : ''}</div>`;
-  $('#logo').onchange = async e => { const f = e.target.files[0]; if (f) { c.logo = await shrinkImage(f, 400); toast('Logotipo carregado. Salve para manter.'); } };
+  <div class="actions"><button class="btn block" id="save">${isNew ? 'Salvar e abrir pasta de trabalho' : 'Salvar'}</button>
+    ${isNew ? '' : `<a class="btn sec sm" href="#/pasta/${c.id}">Abrir pasta de trabalho</a><button class="btn danger sm" id="del">Excluir</button>`}</div>`;
+  $('[name="cnpj"]').addEventListener('change', e => { e.target.value = fmtCnpj(e.target.value); });
+  $('#logo').onchange = async e => { const file = e.target.files[0]; if (file) { c.logo = await shrinkImage(file, 400); toast('Logotipo carregado. Salve para manter.'); } };
   if ($('#rmLogo')) $('#rmLogo').onclick = () => { c.logo = ''; $('.imgprev').remove(); $('#rmLogo').remove(); };
   $('#save').onclick = async () => {
-    $$('[name]', main()).forEach(f => c[f.name] = f.value.trim());
+    $$('[name]', main()).forEach(x => c[x.name] = x.value.trim());
+    c.uf = (c.uf || '').toUpperCase(); c.cnpj = fmtCnpj(c.cnpj);
     if (!c.nome) { alert('Informe o nome do cliente.'); return; }
-    await DB.put('clientes', c); toast('Cliente salvo.'); location.hash = '#/clientes';
+    await DB.put('clientes', c); toast('Cliente salvo.');
+    location.hash = isNew ? '#/pasta/' + c.id : '#/clientes';
   };
   if ($('#del')) $('#del').onclick = async () => {
     const used = (await DB.all('certs')).some(x => x.clienteId === c.id);
