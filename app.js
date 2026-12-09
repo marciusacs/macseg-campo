@@ -1,0 +1,807 @@
+/* MACSEG Campo — app de campo para certificados de válvulas de segurança
+   Dados ficam no aparelho (IndexedDB). PDF gerado localmente. Envio ao Google Drive quando houver internet. */
+'use strict';
+
+/* ======================= Banco de dados local ======================= */
+const DB = (() => {
+  let dbp;
+  function open() {
+    if (dbp) return dbp;
+    dbp = new Promise((res, rej) => {
+      const r = indexedDB.open('macseg-campo', 1);
+      r.onupgradeneeded = () => {
+        const d = r.result;
+        d.createObjectStore('kv');
+        d.createObjectStore('clientes', { keyPath: 'id' });
+        d.createObjectStore('padroes', { keyPath: 'id' });
+        d.createObjectStore('certs', { keyPath: 'id' });
+        d.createObjectStore('pdfs');
+      };
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    });
+    return dbp;
+  }
+  async function tx(store, mode, fn) {
+    const d = await open();
+    return new Promise((res, rej) => {
+      const t = d.transaction(store, mode);
+      const s = t.objectStore(store);
+      let out;
+      Promise.resolve(fn(s)).then(v => { out = v; });
+      t.oncomplete = () => res(out);
+      t.onerror = () => rej(t.error);
+    });
+  }
+  const req = r => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+  return {
+    all: store => tx(store, 'readonly', s => req(s.getAll())),
+    get: (store, key) => tx(store, 'readonly', s => req(s.get(key))),
+    put: (store, val, key) => tx(store, 'readwrite', s => req(key === undefined ? s.put(val) : s.put(val, key))),
+    del: (store, key) => tx(store, 'readwrite', s => req(s.delete(key))),
+    clear: store => tx(store, 'readwrite', s => req(s.clear())),
+  };
+})();
+
+/* ======================= Utilidades ======================= */
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const today = () => { const d = new Date(); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 10); };
+const num = v => { if (v === null || v === undefined || v === '') return null; const n = Number(String(v).replace(/\s/g, '').replace(',', '.')); return isNaN(n) ? null : n; };
+const fmtN = (v, d = 2) => v === null || v === undefined || v === '' ? '' : Number(v).toLocaleString('pt-BR', { minimumFractionDigits: d, maximumFractionDigits: d });
+const dBR = iso => iso ? iso.split('-').reverse().join('/') : '';
+const addYears = (iso, n) => { if (!iso) return ''; const [y, m, d] = iso.split('-').map(Number); const dt = new Date(Date.UTC(y + n, m - 1, d)); return dt.toISOString().slice(0, 10); };
+const getPath = (o, p) => p.split('.').reduce((a, k) => (a == null ? a : a[k]), o);
+const setPath = (o, p, v) => { const ks = p.split('.'); let a = o; ks.slice(0, -1).forEach(k => { if (a[k] == null) a[k] = /^\d+$/.test(k) ? [] : {}; a = a[k]; }); a[ks[ks.length - 1]] = v; };
+function toast(msg, ms = 2600) {
+  const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg; document.body.appendChild(t);
+  setTimeout(() => t.remove(), ms);
+}
+const fileToDataURL = f => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(f); });
+const blobToB64 = b => fileToDataURL(b).then(s => s.split(',')[1]);
+async function urlToDataURL(url) { const b = await (await fetch(url)).blob(); return fileToDataURL(b); }
+const safeName = s => String(s || '').replace(/[\\/:*?"<>|#&']/g, '-').replace(/\s+/g, ' ').trim();
+
+/* ======================= Configuração padrão ======================= */
+const DEFAULTS = {
+  resp: { nome: 'Marcius Antônio Cândido dos Santos', cargo: 'Engenheiro Mecânico e de Segurança do Trabalho', crea: '1018639292' },
+  prefixo: 'CMT-VS',
+  seq: { ano: new Date().getFullYear(), prox: 1 },
+  rodape: 'MACSEG Inspeções e Calibrações',
+  googleClientId: '',
+  backupFolder: '',
+  subpasta: '{ANO}/CCV',
+  assinatura: '',
+  textoProcedimento: 'Procedimento interno baseado na 1ª Emenda da Norma PETROBRAS N-2368 REV. D "Inspeção, Manutenção, Calibração e Teste de Válvula de Segurança e/ou Alívio" e no Guia Nº 10 do Instituto Brasileiro de Petróleo.',
+  etapas: [
+    'Inspeção visual externa conforme Guia nº 10 do IBP;',
+    'Teste de recepção;',
+    'Desmontagem total e limpeza da válvula de acordo com os prazos definidos para inspeção interna (se necessário);',
+    'Inspeção visual dos componentes com controle de materiais e dimensões;',
+    'Verificação de folgas, desgastes, trincas, empenamento e corrosão;',
+    'Lapidação e polimento das superfícies de assentamento do bocal e disco com pasta diamantada (se necessário);',
+    'Montagem, ajuste, Teste de Abertura e verificação de repetitividade (3 aberturas consecutivas);',
+    'Teste de vedação conforme item 6.7 do Guia IBP nº 10;',
+    'Pintura com tinta Alumínio 250° (se necessário);',
+    'Lacre com placa de alumínio;',
+    'Comissionamento e verificação da válvula após instalação no equipamento.',
+    'Emissão de Certificado de Ensaio, Inspeção e Manutenção em Válvulas de Segurança;'
+  ],
+  recomendacoes: [
+    'Todas as válvulas de segurança e/ou alívio devem fazer parte de um programa de inspeção que estabeleça a frequência de inspeção e informe as datas da última e próxima inspeção, tipo de inspeção efetuada e o responsável pela atualização dos dados.',
+    'O presente relatório refere-se exclusivamente ao instrumento ensaiado, não sendo extensivo a qualquer outro, ainda que similar;',
+    'Este relatório somente pode ser produzido em sua forma integral. A reprodução parcial ou ainda a utilização para quaisquer outros fins, depende da prévia autorização formal da MACSEG Engenharia, Inspeção e Consultoria em Segurança do Trabalho LTDA.'
+  ],
+  vedacaoPct: 90
+};
+
+let CFG = null;
+async function loadCfg() {
+  const c = await DB.get('kv', 'cfg');
+  CFG = Object.assign(structuredClone(DEFAULTS), c || {});
+  if (!c) {
+    await DB.put('kv', CFG, 'cfg');
+    // dados iniciais retirados da planilha atual
+    await DB.put('padroes', { id: uid(), apelido: 'Zurich 0-25', instrumento: 'Manômetro Padrão Analógico', fabricante: 'Zurich', tipo: 'Analógico', serie: 'A33072 / 05 / 2024', faixaMin: 0, faixaMax: 25, resolucao: '0,1', classe: 'A3', certificado: '307089/26', validade: '2027-04-19', ativo: true });
+    await DB.put('clientes', { id: uid(), nome: 'BOI BRASIL - ARAGUAÍNA', endereco: 'ROD BR 153 KM 137 A DIREITA, EST DA AGUA AMARELA, ZONA RURAL, CEP: 77.834-899, ARAGUAÍNA-TO', art: 'TO20260644588', sigla: 'BBARA', pastaDrive: '', logo: '' });
+  }
+  return CFG;
+}
+const saveCfg = () => DB.put('kv', CFG, 'cfg');
+
+/* ======================= Navegação ======================= */
+const main = () => $('#main');
+function setTitle(t, nav) {
+  $('#title').textContent = t;
+  $$('nav a').forEach(a => a.classList.toggle('on', a.dataset.nav === nav));
+}
+const routes = [
+  [/^#?\/?$/, viewCerts],
+  [/^#\/cert\/(.+)$/, viewCert],
+  [/^#\/clientes$/, viewClientes],
+  [/^#\/cliente\/(.+)$/, viewCliente],
+  [/^#\/padroes$/, viewPadroes],
+  [/^#\/padrao\/(.+)$/, viewPadrao],
+  [/^#\/config$/, viewConfig],
+];
+async function router() {
+  const h = location.hash || '#/';
+  for (const [re, fn] of routes) {
+    const m = h.match(re);
+    if (m) {
+      const old = $('#main'), fresh = old.cloneNode(false); old.replaceWith(fresh); // remove ouvintes da tela anterior
+      window.scrollTo(0, 0); await fn(...m.slice(1)); return;
+    }
+  }
+  location.hash = '#/';
+}
+window.addEventListener('hashchange', router);
+
+function updateNet() { const on = navigator.onLine; const n = $('#net'); n.textContent = on ? 'online' : 'offline'; n.classList.toggle('off', !on); }
+window.addEventListener('online', () => { updateNet(); Drive.syncPending(true); });
+window.addEventListener('offline', updateNet);
+
+/* ======================= Lista de certificados ======================= */
+function statusTag(c) {
+  if (c.status !== 'emitido') return '<span class="tag draft">Rascunho</span>';
+  const d = c.drive?.status;
+  if (d === 'enviado') return '<span class="tag ok">No Drive</span>';
+  if (d === 'erro') return '<span class="tag err">Erro envio</span>';
+  return '<span class="tag pend">Envio pendente</span>';
+}
+async function viewCerts() {
+  setTitle('Certificados', 'certs');
+  const [certs, clientes] = await Promise.all([DB.all('certs'), DB.all('clientes')]);
+  const cmap = Object.fromEntries(clientes.map(c => [c.id, c]));
+  certs.sort((a, b) => (b.atualizadoEm || '').localeCompare(a.atualizadoEm || ''));
+  const pend = certs.filter(c => c.status === 'emitido' && c.drive?.status !== 'enviado').length;
+  main().innerHTML = `
+    ${pend ? `<div class="alert warn" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+      <span>${pend} certificado(s) aguardando envio ao Drive.</span>
+      <button class="btn sm" id="syncNow">Enviar agora</button></div>` : ''}
+    <input class="search" id="q" placeholder="Buscar por nº, TAG, equipamento, cliente…">
+    <div class="row" style="margin-bottom:10px">
+      <select id="fCli"><option value="">Todos os clientes</option>${clientes.map(c => `<option value="${c.id}">${esc(c.nome)}</option>`).join('')}</select>
+      <select id="fSt"><option value="">Todos os status</option><option value="rascunho">Rascunhos</option><option value="pend">Envio pendente</option><option value="enviado">No Drive</option></select>
+    </div>
+    <div id="list"></div>
+    <div class="actions" style="margin-top:12px"><button class="btn sec sm" id="csv">Exportar relação (CSV)</button></div>
+    <button class="btn yel fab" id="novo">＋ Nova válvula</button>`;
+  const draw = () => {
+    const q = $('#q').value.toLowerCase().trim(), fc = $('#fCli').value, fs = $('#fSt').value;
+    const rows = certs.filter(c => {
+      if (fc && c.clienteId !== fc) return false;
+      if (fs === 'rascunho' && c.status === 'emitido') return false;
+      if (fs === 'pend' && !(c.status === 'emitido' && c.drive?.status !== 'enviado')) return false;
+      if (fs === 'enviado' && c.drive?.status !== 'enviado') return false;
+      if (!q) return true;
+      return [c.numero, c.tag, c.equipamento, c.tagEquip, c.serie, cmap[c.clienteId]?.nome].join(' ').toLowerCase().includes(q);
+    });
+    $('#list').innerHTML = rows.length ? rows.map(c => `
+      <div class="list-item" data-id="${c.id}">
+        <div class="grow">
+          <b>${esc(c.numero || 'Sem número')} · ${esc(c.tag || 'sem TAG')}</b>
+          <small>${esc(c.equipamento || '—')} ${c.tagEquip ? '(' + esc(c.tagEquip) + ')' : ''} · ${fmtN(c.ajuste)} kgf/cm²</small>
+          <small>${esc(cmap[c.clienteId]?.nome || 'Sem cliente')} · ${dBR(c.dataCalibracao)}</small>
+        </div>${statusTag(c)}
+      </div>`).join('') : '<p class="muted">Nenhum certificado. Toque em “Nova válvula”.</p>';
+  };
+  ['q', 'fCli', 'fSt'].forEach(id => $('#' + id).addEventListener('input', draw));
+  $('#list').addEventListener('click', e => { const it = e.target.closest('.list-item'); if (it) location.hash = '#/cert/' + it.dataset.id; });
+  $('#novo').onclick = async () => {
+    const c = newCert();
+    const last = certs.find(x => x.clienteId) || (clientes.length === 1 ? { clienteId: clientes[0].id } : null);
+    if (last) { c.clienteId = last.clienteId; c.art = cmap[last.clienteId]?.art || ''; }
+    await DB.put('certs', c); location.hash = '#/cert/' + c.id;
+  };
+  $('#csv').onclick = () => exportCSV(certs, cmap, $('#fCli').value);
+  if ($('#syncNow')) $('#syncNow').onclick = () => Drive.syncPending(false).then(() => router());
+  draw();
+}
+
+function newCert() {
+  const d = today();
+  return {
+    id: uid(), status: 'rascunho', numero: '', rev: 0, clienteId: '', art: '',
+    tag: '', equipamento: '', tagEquip: '', setor: '', fabricante: '', modelo: '', serie: '', entrada: '', saida: '', fluido: '',
+    checklist: { corpo: 'A', lacre: 'A', obstrucao: 'A', pressaoLacre: 'A' },
+    recepcao: { pressao: '', naoAbriu: false, obs: '' },
+    manutencao: { corpo: false, bocal: false, mola: false, guias: false, haste: false },
+    ajuste: '', leituras: ['', '', ''], vedacao: '', vedacaoManual: false, aprovada: 'SIM', observacao: '',
+    padraoId: '', dataCalibracao: d, proximaCalibracao: addYears(d, 1), dataEmissao: '',
+    drive: { status: 'nao' }, criadoEm: new Date().toISOString(), atualizadoEm: new Date().toISOString()
+  };
+}
+
+function exportCSV(certs, cmap, cliId) {
+  const rows = certs.filter(c => c.status === 'emitido' && (!cliId || c.clienteId === cliId))
+    .sort((a, b) => a.numero.localeCompare(b.numero));
+  const H = ['Nº do Certificado', 'TAG PSV', 'Equipamento', 'TAG Equip.', 'Setor', 'Fabricante', 'Modelo', 'Nº Série', 'Entrada', 'Saída', 'Pressão de Ajuste (kgf/cm²)', 'Data do Ensaio', 'Próxima Calibração', 'Status', 'Cliente'];
+  const q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const lines = [H.map(q).join(';')].concat(rows.map(c => [c.numero, c.tag, c.equipamento, c.tagEquip, c.setor, c.fabricante || 'Não informado', c.modelo || 'Não informado', c.serie || 'Não informado', c.entrada, c.saida, fmtN(c.ajuste), dBR(c.dataCalibracao), dBR(c.proximaCalibracao), c.aprovada === 'SIM' ? 'Aprovada' : 'Reprovada', cmap[c.clienteId]?.nome].map(q).join(';')));
+  const blob = new Blob(['﻿' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `Relacao de valvulas ${today()}.csv`; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+/* ======================= Formulário do certificado ======================= */
+function padraoCheck(p, ajuste, data) {
+  // retorna motivo de bloqueio ou '' se o padrão pode ser usado
+  if (!p) return 'Padrão não encontrado';
+  if (ajuste !== null && p.faixaMax !== null && ajuste > Number(p.faixaMax)) return `pressão de ajuste acima da escala (máx. ${fmtN(p.faixaMax, 1)})`;
+  if (p.validade && data && p.validade < data) return `calibração vencida em ${dBR(p.validade)}`;
+  return '';
+}
+function bestPadrao(padroes, ajuste, data) {
+  const ok = padroes.filter(p => p.ativo !== false && !padraoCheck(p, ajuste, data));
+  ok.sort((a, b) => Number(a.faixaMax) - Number(b.faixaMax)); // menor escala que atende = melhor leitura
+  return ok[0] || null;
+}
+
+async function viewCert(id) {
+  let c = await DB.get('certs', id);
+  if (!c) { location.hash = '#/'; return; }
+  const [clientes, padroes, certs] = await Promise.all([DB.all('clientes'), DB.all('padroes'), DB.all('certs')]);
+  const locked = c.status === 'emitido';
+  setTitle(c.numero || 'Nova válvula', 'certs');
+
+  const inp = (path, label, attrs = '') => `<label>${label}<input name="${path}" value="${esc(getPath(c, path))}" ${attrs} ${locked ? 'disabled' : ''}></label>`;
+  const numI = (path, label) => inp(path, label, 'inputmode="decimal" class="num" autocomplete="off"');
+  const seg = (path, opts) => `<div class="seg" data-path="${path}">${opts.map(o => `<button type="button" data-val="${o}" class="${getPath(c, path) === o ? 'on' : ''}" ${locked ? 'disabled' : ''}>${o}</button>`).join('')}</div>`;
+  const ckRow = (path, text) => `<div class="ck"><span>${text}</span>${seg(path, ['A', 'R'])}</div>`;
+  const mt = (path, text) => `<label class="chk"><input type="checkbox" name="${path}" ${getPath(c, path) ? 'checked' : ''} ${locked ? 'disabled' : ''}> ${text}</label>`;
+  const dl = (id, vals) => `<datalist id="${id}">${[...new Set(vals.filter(Boolean))].sort().map(v => `<option value="${esc(v)}">`).join('')}</datalist>`;
+  const hist = k => certs.map(x => x[k]);
+
+  main().innerHTML = `
+    ${locked ? `<div class="alert ${c.drive?.status === 'enviado' ? 'ok' : 'warn'}">Certificado emitido em ${dBR(c.dataEmissao)}${c.rev ? ' (rev. ' + c.rev + ')' : ''}. ${c.drive?.status === 'enviado' ? 'Arquivo no Drive.' : c.drive?.status === 'erro' ? 'Falha no envio: ' + esc(c.drive.msg || '') : 'Aguardando envio ao Drive.'}</div>` : ''}
+    <div class="card"><h2>Solicitante</h2>
+      <label>Cliente<select name="clienteId" ${locked ? 'disabled' : ''}><option value="">Selecione…</option>
+        ${clientes.map(k => `<option value="${k.id}" ${k.id === c.clienteId ? 'selected' : ''}>${esc(k.nome)}</option>`).join('')}</select></label>
+      ${inp('art', 'ART')}
+    </div>
+
+    <div class="card"><h2>Válvula e processo</h2>
+      <div class="row">${inp('tag', 'TAG da válvula', 'list="dlTag" autocapitalize="characters"')}${inp('serie', 'Nº de série', 'list="dlSerie"')}</div>
+      <div class="hint">Ao informar uma TAG ou nº de série já cadastrado, os dados da válvula são preenchidos com o último certificado.</div>
+      <div class="row">${inp('fabricante', 'Fabricante', 'list="dlFab"')}${inp('modelo', 'Modelo', 'list="dlMod"')}</div>
+      <div class="row">${inp('entrada', 'Entrada', 'list="dlDim" placeholder="1/2&quot;"')}${inp('saida', 'Saída', 'list="dlDim" placeholder="1&quot;"')}</div>
+      ${inp('equipamento', 'Equipamento protegido', 'list="dlEq"')}
+      <div class="row">${inp('tagEquip', 'TAG do equipamento', 'list="dlTagEq"')}${inp('setor', 'Setor', 'list="dlSetor"')}</div>
+      ${inp('fluido', 'Fluido', 'list="dlFluido"')}
+      ${dl('dlTag', hist('tag'))}${dl('dlSerie', hist('serie'))}${dl('dlFab', hist('fabricante'))}${dl('dlMod', hist('modelo'))}
+      ${dl('dlDim', hist('entrada').concat(hist('saida'), ['1/4"', '1/2"', '3/4"', '1"', '1.1/4"', '1.1/2"', '2"']))}
+      ${dl('dlEq', hist('equipamento'))}${dl('dlTagEq', hist('tagEquip'))}${dl('dlSetor', hist('setor'))}${dl('dlFluido', hist('fluido').concat(['AMÔNIA', 'VAPOR', 'AR COMPRIMIDO']))}
+    </div>
+
+    <div class="card"><h2>Checklist de inspeção externa</h2>
+      ${ckRow('checklist.corpo', 'Avaliação externa do corpo, capuz, castelo')}
+      ${ckRow('checklist.lacre', 'Válvula com lacre intacto da última inspeção')}
+      ${ckRow('checklist.obstrucao', 'Sem obstruções no bocal de entrada e descarga')}
+      ${ckRow('checklist.pressaoLacre', 'Pressão de abertura igual à indicada no lacre')}
+    </div>
+
+    <div class="card"><h2>Teste de recepção</h2>
+      <div class="row">${numI('recepcao.pressao', 'Pressão de abertura (kgf/cm²)')}
+        <label class="chk" style="border:0;margin-top:22px"><input type="checkbox" name="recepcao.naoAbriu" ${c.recepcao.naoAbriu ? 'checked' : ''} ${locked ? 'disabled' : ''}> Não abriu</label></div>
+      <label>Obs. do teste de recepção<textarea name="recepcao.obs" ${locked ? 'disabled' : ''}>${esc(c.recepcao.obs)}</textarea></label>
+    </div>
+
+    <div class="card"><h2>Manutenção interna (quando realizada)</h2>
+      ${mt('manutencao.corpo', 'Manutenção/limpeza do corpo, castelo e capuz')}
+      ${mt('manutencao.bocal', 'Lapidação do bocal e do disco/troca de reparo vedação')}
+      ${mt('manutencao.mola', 'Avaliação dimensional e limpeza da mola')}
+      ${mt('manutencao.guias', 'Avaliação e limpeza dos suportes e guias do disco')}
+      ${mt('manutencao.haste', 'Avaliação e limpeza da haste, parafusos, porcas e plugs')}
+    </div>
+
+    <div class="card"><h2>Testes finais e ensaio de vedação</h2>
+      <div class="row">${numI('ajuste', 'Pressão de ajuste (kgf/cm²)')}${inp('dataCalibracao', 'Data da calibração', 'type="date"')}</div>
+      <label>Manômetro padrão<select name="padraoId" id="padraoSel" ${locked ? 'disabled' : ''}></select></label>
+      <div id="padraoMsg"></div>
+      <div class="row3">${numI('leituras.0', '1º teste')}${numI('leituras.1', '2º teste')}${numI('leituras.2', '3º teste')}</div>
+      <div id="desvio" class="hint"></div>
+      <div class="row">${numI('vedacao', 'Pressão do teste de vedação')}
+        <label>Aprovada?<br>${seg('aprovada', ['SIM', 'NÃO'])}</label></div>
+      <div class="hint" id="vedHint"></div>
+      <label>Observação<textarea name="observacao" placeholder="Não há." ${locked ? 'disabled' : ''}>${esc(c.observacao)}</textarea></label>
+      ${inp('proximaCalibracao', 'Próxima calibração', 'type="date"')}
+    </div>
+
+    <div class="sticky-actions"><div class="actions" id="acts"></div></div>`;
+
+  const padraoById = Object.fromEntries(padroes.map(p => [p.id, p]));
+  const save = debounce(async () => { c.atualizadoEm = new Date().toISOString(); await DB.put('certs', c); }, 350);
+
+  function renderPadroes() {
+    const aj = num(c.ajuste), dt = c.dataCalibracao;
+    if (!locked) {
+      const cur = padraoById[c.padraoId];
+      if (!cur || padraoCheck(cur, aj, dt)) { const b = bestPadrao(padroes, aj, dt); c.padraoId = b ? b.id : ''; }
+    }
+    const sel = $('#padraoSel');
+    const list = locked && c.padraoSnapshot ? [c.padraoSnapshot] : padroes.filter(p => p.ativo !== false || p.id === c.padraoId);
+    sel.innerHTML = '<option value="">Selecione…</option>' + list.map(p => {
+      const why = locked ? '' : padraoCheck(p, aj, dt);
+      return `<option value="${p.id}" ${p.id === c.padraoId ? 'selected' : ''} ${why ? 'disabled' : ''}>${esc(p.apelido || p.fabricante)} — ${fmtN(p.faixaMin, 0)} a ${fmtN(p.faixaMax, 0)} kgf/cm² · cert. ${esc(p.certificado)}${why ? ' (' + why + ')' : ''}</option>`;
+    }).join('');
+    const p = locked ? c.padraoSnapshot : padraoById[c.padraoId];
+    let msg = '';
+    if (!p && aj !== null) msg = '<div class="alert bad">Nenhum manômetro padrão cadastrado atende esta pressão de ajuste com calibração válida.</div>';
+    else if (p && aj !== null && !locked) {
+      const pct = aj / Number(p.faixaMax) * 100;
+      if (pct < 25 || pct > 75) msg = `<div class="alert warn">Ajuste em ${fmtN(pct, 0)}% da escala do padrão. Boa prática: trabalhar entre 25% e 75% da escala.</div>`;
+    }
+    $('#padraoMsg').innerHTML = msg;
+  }
+  function renderCalc() {
+    const aj = num(c.ajuste);
+    if (!c.vedacaoManual && !locked) {
+      c.vedacao = aj === null ? '' : Math.round(aj * (CFG.vedacaoPct / 100) * 100) / 100;
+      const f = $('[name="vedacao"]'); if (f && document.activeElement !== f) f.value = c.vedacao === '' ? '' : String(c.vedacao).replace('.', ',');
+    }
+    $('#vedHint').textContent = c.vedacaoManual ? 'Valor informado manualmente.' : `Calculado automaticamente: ${CFG.vedacaoPct}% da pressão de ajuste.`;
+    const L = c.leituras.map(num).filter(v => v !== null);
+    if (aj && L.length) {
+      const dev = Math.max(...L.map(v => Math.abs(v - aj) / aj * 100));
+      $('#desvio').textContent = `Maior desvio das leituras em relação ao ajuste: ${fmtN(dev, 1)}%`;
+    } else $('#desvio').textContent = '';
+  }
+  function renderActs() {
+    const a = $('#acts');
+    if (!locked) {
+      a.innerHTML = `<button class="btn yel block" id="emit">Finalizar e gerar PDF</button>
+        <button class="btn sec sm" id="dup">Duplicar</button>${c.numero ? '' : '<button class="btn danger sm" id="del">Excluir rascunho</button>'}`;
+      $('#emit').onclick = () => emit(c);
+      if ($('#del')) $('#del').onclick = async () => { if (confirm('Excluir este rascunho?')) { await DB.del('certs', c.id); location.hash = '#/'; } };
+    } else {
+      a.innerHTML = `<button class="btn block" id="open">Abrir PDF</button>
+        <button class="btn sec sm" id="share">Compartilhar</button>
+        <button class="btn sec sm" id="send">${c.drive?.status === 'enviado' ? 'Reenviar ao Drive' : 'Enviar ao Drive'}</button>
+        <button class="btn sec sm" id="dup">Duplicar p/ nova válvula</button>
+        <button class="btn danger sm" id="reopen">Corrigir (gera revisão)</button>`;
+      $('#open').onclick = () => openPdf(c);
+      $('#share').onclick = () => sharePdf(c);
+      $('#send').onclick = async () => { await Drive.upload(c.id, false); router(); };
+      $('#reopen').onclick = async () => {
+        if (!confirm('Reabrir para correção? O número será mantido e o PDF será substituído (revisão ' + ((c.rev || 0) + 1) + ').')) return;
+        c.status = 'rascunho'; c.reabrindo = true; await DB.put('certs', c); router();
+      };
+    }
+    $('#dup').onclick = async () => {
+      const n = newCert();
+      ['clienteId', 'art', 'equipamento', 'tagEquip', 'setor', 'fabricante', 'modelo', 'entrada', 'saida', 'fluido', 'ajuste', 'padraoId', 'dataCalibracao', 'proximaCalibracao'].forEach(k => n[k] = c[k]);
+      await DB.put('certs', n); location.hash = '#/cert/' + n.id; toast('Dados do equipamento copiados. Informe TAG, série e leituras.');
+    };
+  }
+
+  function fillFromHistory(key, val) {
+    if (!val) return;
+    const prev = certs.filter(x => x.id !== c.id && x[key] && x[key].toUpperCase() === val.toUpperCase() && (!c.clienteId || x.clienteId === c.clienteId))
+      .sort((a, b) => (b.atualizadoEm || '').localeCompare(a.atualizadoEm || ''))[0];
+    if (!prev) return;
+    const ks = ['tag', 'serie', 'fabricante', 'modelo', 'entrada', 'saida', 'equipamento', 'tagEquip', 'setor', 'fluido', 'ajuste'];
+    let n = 0;
+    ks.forEach(k => { if (!c[k] && prev[k]) { c[k] = prev[k]; const f = $(`[name="${k}"]`); if (f) f.value = prev[k]; n++; } });
+    if (n) { toast(`Dados preenchidos a partir de ${prev.numero || 'cadastro anterior'}.`); renderPadroes(); renderCalc(); save(); }
+  }
+
+  main().addEventListener('input', e => {
+    const f = e.target; if (!f.name || locked) return;
+    let v = f.type === 'checkbox' ? f.checked : f.value;
+    if (f.name === 'vedacao') c.vedacaoManual = v !== '';
+    setPath(c, f.name, v);
+    if (f.name === 'clienteId') { const k = clientes.find(x => x.id === v); if (k && k.art) { c.art = k.art; $('[name="art"]').value = k.art; } }
+    if (f.name === 'dataCalibracao') { c.proximaCalibracao = addYears(v, 1); $('[name="proximaCalibracao"]').value = c.proximaCalibracao; }
+    if (['ajuste', 'dataCalibracao', 'padraoId'].includes(f.name)) renderPadroes();
+    if (f.name === 'ajuste' || f.name.startsWith('leituras') || f.name === 'vedacao') renderCalc();
+    save();
+  });
+  main().addEventListener('change', e => {
+    const f = e.target; if (locked) return;
+    if (f.name === 'tag' || f.name === 'serie') fillFromHistory(f.name, f.value.trim());
+    if (f.name === 'tag' || f.name === 'tagEquip') { f.value = f.value.toUpperCase(); setPath(c, f.name, f.value); save(); }
+  });
+  $$('.seg').forEach(s => s.addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b || locked) return;
+    setPath(c, s.dataset.path, b.dataset.val);
+    $$('button', s).forEach(x => x.classList.toggle('on', x === b)); save();
+  }));
+  const p0 = c.padraoId;
+  renderPadroes(); renderCalc(); renderActs();
+  if (!locked && c.padraoId !== p0) save();
+}
+
+function debounce(fn, ms) { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; }
+
+/* ======================= Emissão ======================= */
+function validate(c, cli, p) {
+  const e = [];
+  if (!cli) e.push('Selecione o cliente.');
+  if (!c.equipamento) e.push('Informe o equipamento protegido.');
+  if (num(c.ajuste) === null) e.push('Informe a pressão de ajuste.');
+  if (c.leituras.some(v => num(v) === null)) e.push('Informe as 3 leituras do teste de abertura.');
+  if (num(c.vedacao) === null) e.push('Informe a pressão do teste de vedação.');
+  if (!c.dataCalibracao) e.push('Informe a data da calibração.');
+  if (!p) e.push('Selecione o manômetro padrão.');
+  else { const w = padraoCheck(p, num(c.ajuste), c.dataCalibracao); if (w) e.push('Manômetro padrão inválido: ' + w + '.'); }
+  if (!c.recepcao.naoAbriu && num(c.recepcao.pressao) === null) e.push('Informe a pressão de abertura do teste de recepção (ou marque “Não abriu”).');
+  return e;
+}
+
+async function nextNumber() {
+  const y = new Date().getFullYear();
+  if (CFG.seq.ano !== y) CFG.seq = { ano: y, prox: 1 };
+  const n = `${CFG.prefixo}-${CFG.seq.ano}-${String(CFG.seq.prox).padStart(3, '0')}`;
+  CFG.seq.prox += 1; await saveCfg();
+  return n;
+}
+
+let ASSETS = null;
+async function assets() {
+  if (ASSETS) return ASSETS;
+  const [logo, reg, bold] = await Promise.all([
+    urlToDataURL('logo-macseg.png'),
+    fetch('fonts/LiberationSans-Regular.ttf').then(r => r.blob()).then(blobToB64),
+    fetch('fonts/LiberationSans-Bold.ttf').then(r => r.blob()).then(blobToB64),
+  ]);
+  ASSETS = { logo, fonts: { regular: reg, bold } };
+  return ASSETS;
+}
+
+async function buildPdf(c) {
+  const a = await assets();
+  const cli = c.clienteSnapshot;
+  const data = Object.assign({}, c, {
+    cliente: cli, padrao: c.padraoSnapshot,
+    ajuste: num(c.ajuste), vedacao: num(c.vedacao), leituras: c.leituras.map(num),
+    recepcao: Object.assign({}, c.recepcao, { pressao: num(c.recepcao.pressao) ?? '' }),
+    padraoFaixa: null
+  });
+  const doc = CertPDF.build(window.jspdf.jsPDF, data, {
+    logo: a.logo, fonts: a.fonts, resp: CFG.resp, assinatura: CFG.assinatura || '',
+    textoProcedimento: CFG.textoProcedimento, etapas: CFG.etapas, recomendacoes: CFG.recomendacoes,
+    rodape: CFG.rodape + (c.rev ? `  |  Revisão ${c.rev}` : '')
+  });
+  return doc.output('blob');
+}
+
+function pdfName(c) { return safeName(`${c.numero} - ${c.tag || c.serie || 'PSV'} - ${c.tagEquip || c.equipamento || ''}`).replace(/ - $/, '') + '.pdf'; }
+
+async function emit(c) {
+  const [cli, p] = await Promise.all([c.clienteId ? DB.get('clientes', c.clienteId) : null, c.padraoId ? DB.get('padroes', c.padraoId) : null]);
+  const errs = validate(c, cli, p);
+  if (errs.length) { alert('Antes de finalizar:\n\n• ' + errs.join('\n• ')); return; }
+  if (!c.numero) c.numero = await nextNumber();
+  if (c.reabrindo) { c.rev = (c.rev || 0) + 1; delete c.reabrindo; }
+  c.clienteSnapshot = { nome: cli.nome, endereco: cli.endereco, logo: cli.logo || '' };
+  c.padraoSnapshot = Object.assign({}, p);
+  c.dataEmissao = today();
+  c.status = 'emitido';
+  c.drive = Object.assign({}, c.drive, { status: 'pendente', msg: '' });
+  c.arquivo = pdfName(c);
+  c.atualizadoEm = new Date().toISOString();
+  try {
+    const blob = await buildPdf(c);
+    await DB.put('pdfs', blob, c.id);
+  } catch (err) { console.error(err); alert('Erro ao gerar o PDF: ' + err.message); c.status = 'rascunho'; await DB.put('certs', c); return; }
+  await DB.put('certs', c);
+  toast(`${c.numero} emitido.`);
+  await router();
+  if (navigator.onLine) Drive.upload(c.id, true).then(router);
+}
+
+async function getPdf(c) { let b = await DB.get('pdfs', c.id); if (!b) { b = await buildPdf(c); await DB.put('pdfs', b, c.id); } return b; }
+async function openPdf(c) {
+  const b = await getPdf(c); const url = URL.createObjectURL(b);
+  const w = window.open(url, '_blank');
+  if (!w) { const a = document.createElement('a'); a.href = url; a.download = c.arquivo || pdfName(c); a.click(); }
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+async function sharePdf(c) {
+  const b = await getPdf(c);
+  const f = new File([b], c.arquivo || pdfName(c), { type: 'application/pdf' });
+  if (navigator.canShare && navigator.canShare({ files: [f] })) { try { await navigator.share({ files: [f], title: c.numero }); } catch (_) { } }
+  else { const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = f.name; a.click(); }
+}
+
+/* ======================= Google Drive ======================= */
+const Drive = (() => {
+  let token = null, exp = 0, gisLoaded = null, busy = false;
+  const folderId = s => { if (!s) return ''; const m = String(s).match(/folders\/([\w-]+)/) || String(s).match(/[?&]id=([\w-]+)/); return m ? m[1] : String(s).trim(); };
+  function loadGis() {
+    if (gisLoaded) return gisLoaded;
+    gisLoaded = new Promise((res, rej) => {
+      const s = document.createElement('script'); s.src = 'https://accounts.google.com/gsi/client'; s.async = true;
+      s.onload = res; s.onerror = () => { gisLoaded = null; rej(new Error('Não foi possível carregar o login do Google.')); };
+      document.head.appendChild(s);
+    });
+    return gisLoaded;
+  }
+  async function getToken(silent) {
+    if (token && Date.now() < exp - 60000) return token;
+    if (!CFG.googleClientId) throw new Error('Configure o Client ID do Google em Config.');
+    if (silent) throw Object.assign(new Error('Toque em “Enviar agora” para conectar ao Google.'), { soft: true });
+    await loadGis();
+    return new Promise((res, rej) => {
+      const tc = google.accounts.oauth2.initTokenClient({
+        client_id: CFG.googleClientId,
+        scope: 'https://www.googleapis.com/auth/drive',
+        prompt: silent ? '' : undefined,
+        callback: r => {
+          if (r.error) return rej(new Error(r.error_description || r.error));
+          token = r.access_token; exp = Date.now() + (r.expires_in || 3600) * 1000; res(token);
+        },
+        error_callback: e => rej(new Error(e.message || e.type || 'Login cancelado'))
+      });
+      tc.requestAccessToken();
+    });
+  }
+  async function api(url, opt = {}) {
+    const r = await fetch(url, Object.assign({}, opt, { headers: Object.assign({ Authorization: 'Bearer ' + token }, opt.headers || {}) }));
+    if (!r.ok) { let m = r.status + ''; try { m = (await r.json()).error.message; } catch (_) { } throw new Error(m); }
+    return r.json();
+  }
+  async function putFile(parent, name, blob, mime, existingId) {
+    let id = existingId;
+    if (!id) {
+      const q = encodeURIComponent(`name='${name.replace(/'/g, "\\'")}' and '${parent}' in parents and trashed=false`);
+      const f = await api(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id)&supportsAllDrives=true&includeItemsFromAllDrives=true`);
+      id = f.files?.[0]?.id;
+    }
+    const meta = id ? { name } : { name, parents: [parent], mimeType: mime };
+    const fd = new FormData();
+    fd.append('metadata', new Blob([JSON.stringify(meta)], { type: 'application/json' }));
+    fd.append('file', blob);
+    const url = id
+      ? `https://www.googleapis.com/upload/drive/v3/files/${id}?uploadType=multipart&supportsAllDrives=true&fields=id,webViewLink`
+      : `https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id,webViewLink`;
+    return api(url, { method: id ? 'PATCH' : 'POST', body: fd });
+  }
+  const folderCache = {};
+  async function childFolder(parent, name) {
+    const key = parent + '/' + name.toUpperCase();
+    if (folderCache[key]) return folderCache[key];
+    const q = encodeURIComponent(`'${parent}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false`);
+    let pageToken = '', found = null;
+    do {
+      const r = await api(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=nextPageToken,files(id,name)&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true${pageToken ? '&pageToken=' + pageToken : ''}`);
+      found = (r.files || []).find(f => f.name.trim().toUpperCase() === name.trim().toUpperCase());
+      pageToken = found ? '' : (r.nextPageToken || '');
+    } while (pageToken);
+    if (!found) {
+      found = await api('https://www.googleapis.com/drive/v3/files?supportsAllDrives=true&fields=id,name', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, mimeType: 'application/vnd.google-apps.folder', parents: [parent] })
+      });
+    }
+    return (folderCache[key] = found.id);
+  }
+  // pasta da empresa + subpastas configuradas (padrão: {ANO}/CCV), criadas se não existirem
+  async function resolveTarget(base, c) {
+    const ano = (c.dataCalibracao || today()).slice(0, 4);
+    const segs = String(CFG.subpasta || '').replace(/\{ANO\}/gi, ano).split('/').map(x => x.trim()).filter(Boolean);
+    let id = base;
+    for (const sname of segs) id = await childFolder(id, sname);
+    return id;
+  }
+  async function upload(certId, silent) {
+    const c = await DB.get('certs', certId);
+    if (!c || c.status !== 'emitido') return;
+    const cli = await DB.get('clientes', c.clienteId);
+    const parent = folderId(cli?.pastaDrive);
+    try {
+      if (!navigator.onLine) throw new Error('Sem internet. O envio fica pendente.');
+      if (!parent) throw new Error('Cadastre a pasta do Drive do cliente “' + (cli?.nome || '') + '”.');
+      await getToken(silent);
+      const b = await getPdf(c);
+      const target = await resolveTarget(parent, c);
+      const r = await putFile(target, c.arquivo || pdfName(c), b, 'application/pdf', c.drive?.fileId);
+      c.drive = { status: 'enviado', fileId: r.id, link: r.webViewLink || '', at: new Date().toISOString() };
+      await DB.put('certs', c);
+      if (!silent) toast('Enviado ao Drive.');
+      backup(true).catch(() => { });
+      return true;
+    } catch (e) {
+      c.drive = Object.assign({}, c.drive, { status: (e.soft || !navigator.onLine) ? 'pendente' : 'erro', msg: e.message });
+      await DB.put('certs', c);
+      if (!silent) toast('Envio não concluído: ' + e.message, 4500);
+      return false;
+    }
+  }
+  async function syncPending(silent) {
+    if (busy || !navigator.onLine) return; busy = true;
+    try {
+      const all = (await DB.all('certs')).filter(c => c.status === 'emitido' && c.drive?.status !== 'enviado');
+      let ok = 0;
+      for (const c of all) { if (await upload(c.id, silent)) ok++; else if (silent) break; }
+      if (all.length && !silent) toast(`${ok} de ${all.length} enviado(s).`);
+    } finally { busy = false; }
+  }
+  async function backup(silent) {
+    const parent = folderId(CFG.backupFolder);
+    if (!parent) { if (!silent) toast('Informe a pasta de backup em Config.'); return; }
+    await getToken(silent);
+    const blob = new Blob([JSON.stringify(await exportData())], { type: 'application/json' });
+    await putFile(parent, 'macseg-campo-backup.json', blob, 'application/json');
+    if (!silent) toast('Backup enviado ao Drive.');
+  }
+  return { upload, syncPending, backup, folderId, connect: () => getToken(false) };
+})();
+
+/* ======================= Clientes ======================= */
+async function viewClientes() {
+  setTitle('Clientes', 'clientes');
+  const cs = (await DB.all('clientes')).sort((a, b) => a.nome.localeCompare(b.nome));
+  main().innerHTML = `<div id="list">${cs.map(c => `<div class="list-item" data-id="${c.id}"><div class="grow"><b>${esc(c.nome)}</b>
+    <small>${esc(c.endereco)}</small><small>${c.pastaDrive ? 'Pasta do Drive configurada' : '<span style="color:var(--bad)">Sem pasta do Drive</span>'}</small></div></div>`).join('') || '<p class="muted">Nenhum cliente.</p>'}</div>
+    <button class="btn yel fab" id="novo">＋ Cliente</button>`;
+  $('#list').onclick = e => { const it = e.target.closest('.list-item'); if (it) location.hash = '#/cliente/' + it.dataset.id; };
+  $('#novo').onclick = () => { location.hash = '#/cliente/novo'; };
+}
+async function viewCliente(id) {
+  setTitle('Cliente', 'clientes');
+  const c = id === 'novo' ? { id: uid(), nome: '', endereco: '', art: '', pastaDrive: '', logo: '' } : await DB.get('clientes', id);
+  if (!c) { location.hash = '#/clientes'; return; }
+  main().innerHTML = `<div class="card">
+    <label>Nome / razão social<input name="nome" value="${esc(c.nome)}"></label>
+    <label>Endereço<textarea name="endereco">${esc(c.endereco)}</textarea></label>
+    <label>ART vigente para este cliente<input name="art" value="${esc(c.art)}"></label>
+    <label>Pasta da empresa no Google Drive (link da pasta dentro de EMPRESAS)<input name="pastaDrive" value="${esc(c.pastaDrive)}" placeholder="https://drive.google.com/drive/folders/…"></label>
+    <div class="hint">Os PDFs vão para <b>esta pasta / ${esc((CFG.subpasta || '').replace(/\{ANO\}/gi, 'ano da calibração'))}</b>. Subpastas que não existirem são criadas.</div>
+    <label>Logotipo do cliente (opcional, aparece no canto do certificado)<input type="file" accept="image/png,image/jpeg" id="logo"></label>
+    ${c.logo ? `<img class="imgprev" src="${c.logo}"><button class="btn danger sm" id="rmLogo">Remover logotipo</button>` : ''}
+  </div>
+  <div class="actions"><button class="btn block" id="save">Salvar</button>${id !== 'novo' ? '<button class="btn danger sm" id="del">Excluir</button>' : ''}</div>`;
+  $('#logo').onchange = async e => { const f = e.target.files[0]; if (f) { c.logo = await shrinkImage(f, 400); toast('Logotipo carregado. Salve para manter.'); } };
+  if ($('#rmLogo')) $('#rmLogo').onclick = () => { c.logo = ''; $('.imgprev').remove(); $('#rmLogo').remove(); };
+  $('#save').onclick = async () => {
+    $$('[name]', main()).forEach(f => c[f.name] = f.value.trim());
+    if (!c.nome) { alert('Informe o nome do cliente.'); return; }
+    await DB.put('clientes', c); toast('Cliente salvo.'); location.hash = '#/clientes';
+  };
+  if ($('#del')) $('#del').onclick = async () => {
+    const used = (await DB.all('certs')).some(x => x.clienteId === c.id);
+    if (used) { alert('Há certificados deste cliente. Não é possível excluir.'); return; }
+    if (confirm('Excluir cliente?')) { await DB.del('clientes', c.id); location.hash = '#/clientes'; }
+  };
+}
+function shrinkImage(file, max) {
+  return new Promise(async res => {
+    const url = await fileToDataURL(file); const im = new Image();
+    im.onload = () => {
+      const k = Math.min(1, max / Math.max(im.width, im.height));
+      const cv = document.createElement('canvas'); cv.width = Math.round(im.width * k); cv.height = Math.round(im.height * k);
+      const g = cv.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, cv.width, cv.height); g.drawImage(im, 0, 0, cv.width, cv.height);
+      res(cv.toDataURL('image/png'));
+    };
+    im.src = url;
+  });
+}
+
+/* ======================= Padrões ======================= */
+async function viewPadroes() {
+  setTitle('Manômetros padrão', 'padroes');
+  const ps = (await DB.all('padroes')).sort((a, b) => Number(a.faixaMax) - Number(b.faixaMax));
+  const t = today();
+  main().innerHTML = `<p class="hint">O app sugere automaticamente o padrão de menor escala que cobre a pressão de ajuste e está com calibração válida. Padrões fora da escala ou vencidos ficam bloqueados.</p>
+    <div id="list">${ps.map(p => {
+      const venc = p.validade && p.validade < t;
+      return `<div class="list-item" data-id="${p.id}"><div class="grow"><b>${esc(p.apelido || p.fabricante)} · ${fmtN(p.faixaMin, 0)} a ${fmtN(p.faixaMax, 0)} kgf/cm²</b>
+      <small>${esc(p.fabricante)} · série ${esc(p.serie)} · classe ${esc(p.classe)}</small><small>Cert. ${esc(p.certificado)} · validade ${dBR(p.validade)}</small></div>
+      ${p.ativo === false ? '<span class="tag draft">Inativo</span>' : venc ? '<span class="tag err">Vencido</span>' : '<span class="tag ok">Válido</span>'}</div>`;
+    }).join('') || '<p class="muted">Nenhum padrão.</p>'}</div>
+    <button class="btn yel fab" id="novo">＋ Padrão</button>`;
+  $('#list').onclick = e => { const it = e.target.closest('.list-item'); if (it) location.hash = '#/padrao/' + it.dataset.id; };
+  $('#novo').onclick = () => { location.hash = '#/padrao/novo'; };
+}
+async function viewPadrao(id) {
+  setTitle('Manômetro padrão', 'padroes');
+  const p = id === 'novo' ? { id: uid(), apelido: '', instrumento: 'Manômetro Padrão Analógico', fabricante: '', tipo: 'Analógico', serie: '', faixaMin: 0, faixaMax: '', resolucao: '', classe: '', certificado: '', validade: '', ativo: true } : await DB.get('padroes', id);
+  if (!p) { location.hash = '#/padroes'; return; }
+  const f = (k, l, a = '') => `<label>${l}<input name="${k}" value="${esc(p[k])}" ${a}></label>`;
+  main().innerHTML = `<div class="card">
+    ${f('apelido', 'Apelido (como aparece na lista)', 'placeholder="Ex.: Zurich 0-25"')}
+    ${f('instrumento', 'Instrumento (texto do certificado)')}
+    <div class="row">${f('fabricante', 'Fabricante')}${f('serie', 'Nº de série')}</div>
+    <div class="row">${f('faixaMin', 'Faixa mínima (kgf/cm²)', 'inputmode="decimal"')}${f('faixaMax', 'Faixa máxima (kgf/cm²)', 'inputmode="decimal"')}</div>
+    <div class="row">${f('resolucao', 'Resolução', 'inputmode="decimal"')}${f('classe', 'Classe de exatidão')}</div>
+    <div class="row">${f('certificado', 'Nº do certificado de calibração')}${f('validade', 'Validade da calibração', 'type="date"')}</div>
+    <label class="chk" style="border:0"><input type="checkbox" id="ativo" ${p.ativo !== false ? 'checked' : ''}> Ativo (disponível para seleção)</label>
+  </div>
+  <div class="actions"><button class="btn block" id="save">Salvar</button>${id !== 'novo' ? '<button class="btn danger sm" id="del">Excluir</button>' : ''}</div>`;
+  $('#save').onclick = async () => {
+    $$('[name]', main()).forEach(x => p[x.name] = x.value.trim());
+    p.faixaMin = num(p.faixaMin) ?? 0; p.faixaMax = num(p.faixaMax); p.ativo = $('#ativo').checked;
+    if (p.faixaMax === null || !p.certificado || !p.validade) { alert('Informe faixa máxima, nº do certificado e validade.'); return; }
+    await DB.put('padroes', p); toast('Padrão salvo.'); location.hash = '#/padroes';
+  };
+  if ($('#del')) $('#del').onclick = async () => { if (confirm('Excluir este padrão? Certificados já emitidos mantêm os dados.')) { await DB.del('padroes', p.id); location.hash = '#/padroes'; } };
+}
+
+/* ======================= Configurações ======================= */
+async function exportData() {
+  const [clientes, padroes, certs] = await Promise.all([DB.all('clientes'), DB.all('padroes'), DB.all('certs')]);
+  return { app: 'macseg-campo', versao: 1, exportadoEm: new Date().toISOString(), cfg: CFG, clientes, padroes, certs };
+}
+async function viewConfig() {
+  setTitle('Configurações', 'config');
+  main().innerHTML = `
+  <div class="card"><h2>Responsável técnico</h2>
+    <label>Nome<input id="rNome" value="${esc(CFG.resp.nome)}"></label>
+    <label>Cargo<input id="rCargo" value="${esc(CFG.resp.cargo)}"></label>
+    <label>RNP CREA<input id="rCrea" value="${esc(CFG.resp.crea)}"></label>
+    <label>Assinatura digitalizada (opcional, PNG com fundo transparente)<input type="file" id="ass" accept="image/png,image/jpeg"></label>
+    ${CFG.assinatura ? `<img class="imgprev" src="${CFG.assinatura}"><button class="btn danger sm" id="rmAss">Remover assinatura</button>` : ''}
+  </div>
+  <div class="card"><h2>Numeração</h2>
+    <div class="row"><label>Prefixo<input id="pref" value="${esc(CFG.prefixo)}"></label>
+    <label>Próximo nº em ${CFG.seq.ano}<input id="prox" inputmode="numeric" value="${CFG.seq.prox}"></label></div>
+    <div class="hint">Próximo certificado: <b>${esc(CFG.prefixo)}-${CFG.seq.ano}-${String(CFG.seq.prox).padStart(3, '0')}</b>. A sequência reinicia em 001 na virada do ano.</div>
+  </div>
+  <div class="card"><h2>Google Drive</h2>
+    <label>Client ID do Google (OAuth)<input id="gcid" value="${esc(CFG.googleClientId)}" placeholder="xxxxxxxx.apps.googleusercontent.com"></label>
+    <label>Subpastas dentro da pasta da empresa<input id="subp" value="${esc(CFG.subpasta)}"></label>
+    <div class="hint">Use {ANO} para o ano da calibração. Padrão: {ANO}/CCV → EMPRESAS/&lt;empresa&gt;/2026/CCV.</div>
+    <label>Pasta de backup dos dados (link, opcional)<input id="bkp" value="${esc(CFG.backupFolder)}"></label>
+    <div class="actions"><button class="btn sec sm" id="conn">Conectar ao Google</button><button class="btn sec sm" id="bkNow">Backup no Drive agora</button></div>
+  </div>
+  <div class="card"><h2>Textos do certificado</h2>
+    <label>Procedimento<textarea id="tProc">${esc(CFG.textoProcedimento)}</textarea></label>
+    <label>Etapas (uma por linha, 12 linhas)<textarea id="tEt" style="min-height:220px">${esc(CFG.etapas.join('\n'))}</textarea></label>
+    <label>Informações e recomendações (uma por linha)<textarea id="tRec" style="min-height:180px">${esc(CFG.recomendacoes.join('\n'))}</textarea></label>
+    <div class="row"><label>Teste de vedação (% do ajuste)<input id="ved" inputmode="decimal" value="${CFG.vedacaoPct}"></label>
+    <label>Rodapé<input id="rod" value="${esc(CFG.rodape)}"></label></div>
+  </div>
+  <div class="actions" style="margin-bottom:16px"><button class="btn block" id="save">Salvar configurações</button></div>
+  <div class="card"><h2>Cópia de segurança</h2>
+    <p class="hint">Os dados ficam no aparelho. Exporte uma cópia periodicamente ou configure a pasta de backup no Drive (enviado a cada sincronização).</p>
+    <div class="actions"><button class="btn sec sm" id="exp">Exportar dados (.json)</button>
+    <label class="btn sec sm" style="margin:0">Importar dados<input type="file" id="imp" accept="application/json" hidden></label></div>
+  </div>`;
+  $('#ass').onchange = async e => { const f = e.target.files[0]; if (f) { CFG.assinatura = await shrinkImage(f, 600); await saveCfg(); toast('Assinatura salva.'); router(); } };
+  if ($('#rmAss')) $('#rmAss').onclick = async () => { CFG.assinatura = ''; await saveCfg(); router(); };
+  $('#save').onclick = async () => {
+    const et = $('#tEt').value.split('\n').map(s => s.trim()).filter(Boolean);
+    if (et.length !== 12) { alert(`As etapas precisam ter 12 linhas (há ${et.length}).`); return; }
+    CFG.resp = { nome: $('#rNome').value.trim(), cargo: $('#rCargo').value.trim(), crea: $('#rCrea').value.trim() };
+    CFG.prefixo = $('#pref').value.trim() || 'CMT-VS';
+    CFG.seq.prox = Math.max(1, parseInt($('#prox').value, 10) || 1);
+    CFG.googleClientId = $('#gcid').value.trim(); CFG.backupFolder = $('#bkp').value.trim(); CFG.subpasta = $('#subp').value.trim();
+    CFG.textoProcedimento = $('#tProc').value.trim(); CFG.etapas = et;
+    CFG.recomendacoes = $('#tRec').value.split('\n').map(s => s.trim()).filter(Boolean);
+    CFG.vedacaoPct = num($('#ved').value) || 90; CFG.rodape = $('#rod').value.trim();
+    await saveCfg(); toast('Configurações salvas.'); router();
+  };
+  $('#conn').onclick = async () => { try { CFG.googleClientId = $('#gcid').value.trim(); await saveCfg(); await Drive.connect(); toast('Conectado ao Google.'); } catch (e) { alert(e.message); } };
+  $('#bkNow').onclick = async () => { try { CFG.backupFolder = $('#bkp').value.trim(); await saveCfg(); await Drive.backup(false); } catch (e) { alert(e.message); } };
+  $('#exp').onclick = async () => {
+    const blob = new Blob([JSON.stringify(await exportData(), null, 1)], { type: 'application/json' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `macseg-campo-backup-${today()}.json`; a.click();
+  };
+  $('#imp').onchange = async e => {
+    const f = e.target.files[0]; if (!f) return;
+    try {
+      const d = JSON.parse(await f.text());
+      if (d.app !== 'macseg-campo') throw new Error('Arquivo não reconhecido.');
+      if (!confirm(`Importar ${d.certs.length} certificados, ${d.clientes.length} clientes e ${d.padroes.length} padrões? Registros com o mesmo ID serão substituídos.`)) return;
+      for (const x of d.clientes) await DB.put('clientes', x);
+      for (const x of d.padroes) await DB.put('padroes', x);
+      for (const x of d.certs) await DB.put('certs', x);
+      if (d.cfg) { const keepSeq = CFG.seq.ano === d.cfg.seq?.ano ? Math.max(CFG.seq.prox, d.cfg.seq.prox) : CFG.seq.prox; CFG = Object.assign(CFG, d.cfg); CFG.seq.prox = keepSeq; await saveCfg(); }
+      toast('Dados importados.'); router();
+    } catch (err) { alert('Falha na importação: ' + err.message); }
+  };
+}
+
+/* ======================= Início ======================= */
+(async function init() {
+  updateNet();
+  await loadCfg();
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => { });
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => { });
+  await router();
+  setTimeout(() => Drive.syncPending(true), 3000);
+})();
